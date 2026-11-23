@@ -17,6 +17,7 @@ or its re-exports in ``__init__``.
 from __future__ import annotations
 
 import asyncio
+import base64
 import socket as _socket
 import threading
 import traceback
@@ -29,6 +30,7 @@ import h2.connection
 
 from .utls_bridge.sidecar import SidecarManager
 
+from ._clienthello import ClientHelloInfo, peek_client_hello
 from ._common import logger, ProxyConfig, DEFAULT_CONFIG, Protocol
 from ._interceptor import (
     InterceptedResponse,
@@ -253,19 +255,48 @@ class _ProxyHandler:
         target_tls: Optional[ManagedConnection] = None
 
         try:
-            # Step 1: Send "200" and pause reading
+            # Step 1: Pause reading *before* sending "200".  The browser
+            # cannot send its ClientHello until it receives the 200, so this
+            # guarantees the transport does not consume any of those bytes
+            # in the window between drain() and pause_reading().
+            client.writer.transport.pause_reading() # type: ignore
             client.writer.write(
                 b"HTTP/1.1 200 Connection Established\r\n\r\n"
             )
             await client.writer.drain()
-            client.writer.transport.pause_reading() # type: ignore
+
+            # Step 1.5: Capture the browser's ClientHello before anything
+            # consumes it.  The bytes stay in the kernel buffer; the capture
+            # is a non-consuming MSG_PEEK.  This is browser-agnostic: the
+            # sidecar builds its upstream handshake from the captured bytes,
+            # whether they came from Firefox, Chrome, or anything else.
+            client_hello: Optional[ClientHelloInfo] = None
+            try:
+                client_hello = await peek_client_hello(client, timeout=5.0)
+            except Exception as e:
+                logger.debug(
+                    "[%s:%d] ClientHello capture failed: %s: %s",
+                    host, port, type(e).__name__, e,
+                )
+            if client_hello is not None:
+                logger.debug(
+                    "[%s:%d] ClientHello captured: version=%s resumed=%s "
+                    "early_data=%s sni=%s alpn=%s",
+                    host, port,
+                    client_hello.supported_version,
+                    client_hello.resumed,
+                    client_hello.has_early_data,
+                    client_hello.sni,
+                    ",".join(client_hello.alpn) or "-",
+                )
 
             # Step 2: Connect to target, learn its protocol.
             use_sidecar = self._proxy.sidecar is not None
 
+            target_resumed = False
             if use_sidecar:
-                target_tls, target_protocol = (
-                    await self._connect_via_sidecar(host, port)
+                target_tls, target_protocol, target_resumed = (
+                    await self._connect_via_sidecar(host, port, client_hello)
                 )
                 self._proxy._track_connection(target_tls)
             else:
@@ -276,6 +307,13 @@ class _ProxyHandler:
                     target, side="target", hostname=host,
                 )
                 self._proxy._track_connection(target_tls)
+
+            if client_hello is not None and target_resumed != client_hello.resumed:
+                logger.debug(
+                    "[%s:%d] resumption state differs: browser=%s sidecar=%s "
+                    "(no browser-side forcing yet)",
+                    host, port, client_hello.resumed, target_resumed,
+                )
 
             # Step 3: Browser MITM TLS with matching protocol
             if target_protocol == Protocol.HTTP2:
@@ -322,14 +360,22 @@ class _ProxyHandler:
                     await conn.close()
 
     async def _connect_via_sidecar(
-        self, host: str, port: int
-    ) -> tuple[ManagedConnection, Protocol]:
+        self,
+        host: str,
+        port: int,
+        client_hello: Optional[ClientHelloInfo] = None,
+    ) -> tuple[ManagedConnection, Protocol, bool]:
         """Connect to target through the Go TLS sidecar.
 
-        The sidecar handles TCP → (optional SOCKS5) → Chrome-fingerprinted
-        TLS.  Returns a plaintext ``ManagedConnection`` (the TLS
-        termination lives in the Go process) and the protocol the target
-        negotiated.
+        The sidecar handles TCP → (optional SOCKS5) → TLS.  The upstream
+        ClientHello is built from the browser's captured ClientHello, so the
+        sidecar is browser-agnostic.  Returns a plaintext ``ManagedConnection``
+        (the TLS termination lives in the Go process), the protocol the target
+        negotiated, and whether the upstream TLS session resumed.
+
+        The browser's captured PSK is deliberately not forwarded: it is tied
+        to the browser↔MITM session.  ``resume=auto|off`` only tells the
+        sidecar whether it may use its own origin ticket.
         """
         sidecar = self._proxy.sidecar
         if sidecar is None or sidecar.addr is None:
@@ -361,10 +407,32 @@ class _ProxyHandler:
         try:
             target = f"{host}:{port}"
             sid = self._proxy._session_id
+
+            # The browser is the source of truth for fresh vs resumed, but
+            # its PSK/ticket belongs to the browser↔MITM session and is never
+            # reused upstream.  The sidecar manages its own origin tickets.
+            #
+            #   browser resumed -> auto: try the sidecar's origin ticket.
+            #   browser fresh   -> off:  force a full origin handshake even
+            #                            if the sidecar has a ticket, so the
+            #                            target sees the same fresh/resumed
+            #                            state as the browser connection.
+            #
+            # If the browser resumed and the sidecar cannot (no origin
+            # ticket / origin rejected it), the response reports resumed=0;
+            # the browser-side forcing step is not implemented yet.
+            resume = "auto" if (client_hello is None or client_hello.resumed) else "off"
+
+            parts = [f"CONNECT {target}"]
             if socks:
-                cmd = f"CONNECT {target} socks5://{socks} sid={sid}\n"
-            else:
-                cmd = f"CONNECT {target} sid={sid}\n"
+                parts.append(f"socks5://{socks}")
+            parts.append(f"sid={sid}")
+            parts.append(f"resume={resume}")
+            if client_hello is not None:
+                parts.append(
+                    "hello=" + base64.b64encode(client_hello.raw).decode("ascii")
+                )
+            cmd = " ".join(parts) + "\n"
 
             writer.write(cmd.encode("utf-8"))
             await writer.drain()
@@ -388,16 +456,19 @@ class _ProxyHandler:
                     f"Sidecar unexpected response: {resp}"
                 )
 
-            alpn = resp[3:].strip()
+            tokens = resp[3:].split()
+            alpn = tokens[0] if tokens else ""
+            resumed = any(token == "resumed=1" for token in tokens[1:])
             protocol = Protocol.HTTP2 if alpn == "h2" else Protocol.HTTP1
 
             logger.debug(
-                "[SIDECAR] %s via %s (alpn=%s)",
+                "[SIDECAR] %s via %s (alpn=%s resumed=%s)",
                 target,
                 socks or "direct",
                 alpn,
+                resumed,
             )
-            return ManagedConnection(reader, writer), protocol
+            return ManagedConnection(reader, writer), protocol, resumed
 
         except Exception:
             writer.close()

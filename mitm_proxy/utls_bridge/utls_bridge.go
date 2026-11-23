@@ -1,5 +1,5 @@
 // Package main implements a TLS sidecar process that provides
-// Chrome-fingerprinted TLS connections for a Python MITM proxy.
+// browser-fingerprinted TLS connections for a Python MITM proxy.
 //
 // # Why a separate process?
 //
@@ -7,36 +7,47 @@
 // Bot-detection systems (Akamai, Cloudflare, PerimeterX) compare the
 // ClientHello against known browser fingerprints and block mismatches.
 // This sidecar uses utls (https://github.com/refraction-networking/utls)
-// with HelloChrome_Auto to replicate Chrome's exact ClientHello —
-// including GREASE values, extension order, cipher suites, key-share
-// groups (X25519MLKEM768), ECH, ALPS, and compress_certificate.
+// to build the upstream ClientHello from the browser's captured
+// ClientHello — including cipher suites, extension order, key-share
+// groups, ALPN, and (where supported) ECH/ALPS/compress_certificate.
+//
+// The capture is browser-agnostic: Firefox, Chrome, or anything else that
+// speaks TLS is handled by the same path.  The HelloChrome_Auto preset is
+// only a fallback for clients that do not send a captured hello.
 //
 // # Architecture
 //
 // The Python proxy connects to this sidecar over a local TCP socket.
 // Each connection carries exactly one command:
 //
-//	CONNECT host:port [socks5://proxy:port] [sid=<hex>]\n
-//	  → OK <negotiated-alpn>\n   (success — bidirectional pipe follows)
+//	CONNECT host:port [socks5://proxy:port] [sid=<hex>] [resume=auto|off] [hello=<base64>]\n
+//	  → OK <negotiated-alpn> [resumed=0|1]\n   (success — bidirectional pipe follows)
 //	  → ERR <message>\n          (failure — connection closed)
 //
 //	PING\n               → PONG\n   (health check)
 //	STATS\n              → {"active_conns":...}\n  (JSON metrics)
 //	CLOSESESSION sid=<hex>\n → OK\n (drop a session's TLS ticket caches)
 //
-// The optional CONNECT tokens are order-independent: "sid=" is labelled,
-// the proxy URL is positional.  "sid" identifies the logical proxy
-// session and scopes TLS session-ticket resumption to "<sid>|<exit>", so
-// a session resumes its own tickets to a host over the same SOCKS exit
-// (as a real Chrome would) but never resumes across sessions or exits.
-// A CONNECT without "sid=" does a fresh full handshake (no resumption).
+// The optional CONNECT tokens are order-independent: "sid=", "resume=",
+// and "hello=" are labelled, the proxy URL is positional.  "sid" identifies
+// the logical proxy session and scopes TLS session-ticket resumption to
+// "<sid>|<exit>", so a session resumes its own tickets to a host over the
+// same SOCKS exit but never resumes across sessions or exits.  A CONNECT
+// without "sid=" does a fresh full handshake (no resumption).
+//
+// "hello" is the full TLS record of the browser's ClientHello, base64
+// encoded.  The sidecar parses it into a utls ClientHelloSpec and generates
+// a fresh handshake with the same static structure.  "resume=off" forces a
+// full handshake even when a cached origin ticket exists; "auto" is the
+// default.  The response reports whether the origin handshake actually
+// resumed, so the Python side can align browser and sidecar state.
 //
 // After a successful CONNECT, the sidecar holds the TLS session open
 // and pipes plaintext bytes between the Python proxy and the encrypted
 // target.  The Python side sees a raw TCP stream and handles HTTP/1.1
 // or HTTP/2 framing itself.
 //
-// ALPN is always [h2, http/1.1] (Chrome's default).  The OK response
+// ALPN comes from the captured browser ClientHello.  The OK response
 // reports which protocol the target actually selected so the Python
 // proxy can offer matching ALPN to the browser during its own MITM
 // handshake.
@@ -61,6 +72,7 @@ import (
 	"bufio"
 	"container/list"
 	"context"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -89,16 +101,16 @@ import (
 // Config holds all tunable parameters for the sidecar.
 // Values are populated from command-line flags in main().
 type Config struct {
-	ListenAddr		string        // "host:port" to bind (port 0 = OS-assigned)
-	ReadTimeout		time.Duration // max time to read the command line from Python
-	WriteTimeout	time.Duration // max time to write a response line to Python
-	ConnectTimeout	time.Duration // TCP + SOCKS5 + TLS handshake budget
-	IdleTimeout		time.Duration // inactivity timeout for the bidirectional pipe
-	BufferSize		int           // size of the copy buffer (bytes)
-	MaxConns		int64         // 0 = unlimited concurrent connections
-	Insecure		bool          // skip TLS certificate verification
-	ShutdownCh		<-chan struct{} // closed on SIGTERM/SIGINT to interrupt active pipes
-	PipeWriteTimeout	time.Duration
+	ListenAddr       string          // "host:port" to bind (port 0 = OS-assigned)
+	ReadTimeout      time.Duration   // max time to read the command line from Python
+	WriteTimeout     time.Duration   // max time to write a response line to Python
+	ConnectTimeout   time.Duration   // TCP + SOCKS5 + TLS handshake budget
+	IdleTimeout      time.Duration   // inactivity timeout for the bidirectional pipe
+	BufferSize       int             // size of the copy buffer (bytes)
+	MaxConns         int64           // 0 = unlimited concurrent connections
+	Insecure         bool            // skip TLS certificate verification
+	ShutdownCh       <-chan struct{} // closed on SIGTERM/SIGINT to interrupt active pipes
+	PipeWriteTimeout time.Duration
 }
 
 // Per-session TLS session-ticket caching.
@@ -111,7 +123,7 @@ type Config struct {
 // (b) is itself anomalous (a ticket replayed from a new source IP).
 //
 // But disabling resumption entirely is *also* a fingerprint signal: a real
-// Chrome resumes sessions to hosts it has already seen, so a client that
+// browser resumes sessions to hosts it has already seen, so a client that
 // always does a full handshake stands out to advanced fingerprinting.
 //
 // The fix is scoped caches: each logical proxy session gets its own cache,
@@ -516,32 +528,14 @@ func dialSOCKS5(ctx context.Context, p socks5Proxy, targetHost string, targetPor
 }
 
 // ---------------------------------------------------------------------------
-// Chrome TLS handshake
+// Captured-ClientHello TLS handshake
 // ---------------------------------------------------------------------------
 
-// chromeClientHelloSpec returns a fresh Chrome ClientHelloSpec
-// (HelloChrome_Auto — the latest stable Chrome this utls build knows) with a
-// real pre_shared_key extension appended last, so the fingerprint can carry a
-// resumption PSK.
-//
-// Why not just hand HelloChrome_Auto to UClient?  Because that preset cannot
-// resume: its extension list contains no pre_shared_key, so utls never offers
-// a cached ticket and every connection is a full handshake — exactly the
-// "always fresh" signal we want to avoid.  utls *does* ship resumption-capable
-// presets, but only for older Chrome (the newest is Chrome 115); using one
-// would make the TLS fingerprint disagree with the Chrome-133 User-Agent the
-// proxy presents to the browser, which is a worse tell than not resuming.
-//
-// So we keep the exact current-Chrome fingerprint and append the PSK
-// extension ourselves.  The base spec already includes psk_key_exchange_modes,
-// and pre_shared_key must be the final extension, so appending it is correct.
-// Combined with Config.OmitEmptyPsk, the extension is dropped when no ticket
-// is cached (a first hello then looks like a real Chrome first hello) and
-// included on resumption (matching a real resumed hello).
-//
-// A fresh spec is built per call: ApplyPreset binds per-connection state onto
-// the extension objects, so specs must not be shared between handshakes.
-func chromeClientHelloSpec() (tls.ClientHelloSpec, error) {
+// fallbackClientHelloSpec is used only when the Python side could not
+// capture the browser's ClientHello (e.g. an old client or a non-TLS
+// probe).  It preserves the previous Chrome behaviour so existing callers
+// keep working; normal connections use the captured browser hello.
+func fallbackClientHelloSpec() (tls.ClientHelloSpec, error) {
 	spec, err := tls.UTLSIdToSpec(tls.HelloChrome_Auto)
 	if err != nil {
 		return spec, err
@@ -550,25 +544,131 @@ func chromeClientHelloSpec() (tls.ClientHelloSpec, error) {
 	return spec, nil
 }
 
+// specSupportsTLS13 reports whether the captured spec advertises TLS 1.3.
+//
+// After FromRaw, TLSVersMax is zero whenever a supported_versions
+// extension is present: uTLS defers version selection to SetTLSVers, which
+// parses the extension.  Checking the numeric field alone would therefore
+// miss every TLS 1.3 capture, so inspect the parsed extension too.
+func specSupportsTLS13(spec *tls.ClientHelloSpec) bool {
+	if spec.TLSVersMax >= tls.VersionTLS13 {
+		return true
+	}
+	for _, ext := range spec.Extensions {
+		versions, ok := ext.(*tls.SupportedVersionsExtension)
+		if !ok {
+			continue
+		}
+		for _, version := range versions.Versions {
+			if version == tls.VersionTLS13 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// clientHelloSpecFromCapture turns a captured TLS record into a utls
+// ClientHelloSpec.  It preserves the browser's static structure (cipher
+// suites, extension order, groups, sigalgs, ALPN, etc.) and replaces the
+// captured PSK extension with the sidecar's own resumption extension.
+//
+// A fresh spec is built per handshake: ApplyPreset binds per-connection
+// state onto the extension objects, so specs must not be shared.
+func clientHelloSpecFromCapture(raw []byte) (tls.ClientHelloSpec, error) {
+	fp := &tls.Fingerprinter{AllowBluntMimicry: true}
+	specPtr, err := fp.RawClientHello(raw)
+	if err != nil {
+		return tls.ClientHelloSpec{}, fmt.Errorf("fingerprint captured ClientHello: %w", err)
+	}
+	spec := *specPtr
+
+	// The captured PSK identity/binder belongs to the browser↔MITM session.
+	// It is not valid for the origin.  Drop it and append our own real PSK
+	// extension, driven by the sidecar's origin session cache.
+	kept := spec.Extensions[:0]
+	for _, ext := range spec.Extensions {
+		switch ext.(type) {
+		case *tls.FakePreSharedKeyExtension, *tls.UtlsPreSharedKeyExtension:
+			continue
+		}
+		kept = append(kept, ext)
+	}
+	spec.Extensions = kept
+
+	// TLS 1.3 resumption needs psk_key_exchange_modes and a final
+	// pre_shared_key extension.  Captured Firefox/Chrome hellos already
+	// have the modes extension; add it only if a future client omits it.
+	if specSupportsTLS13(&spec) {
+		hasModes := false
+		for _, ext := range spec.Extensions {
+			if _, ok := ext.(*tls.PSKKeyExchangeModesExtension); ok {
+				hasModes = true
+				break
+			}
+		}
+		if !hasModes {
+			spec.Extensions = append(spec.Extensions, &tls.PSKKeyExchangeModesExtension{
+				Modes: []uint8{tls.PskModeDHE},
+			})
+		}
+		spec.Extensions = append(spec.Extensions, &tls.UtlsPreSharedKeyExtension{})
+	}
+
+	return spec, nil
+}
+
+func clientHelloSpec(helloBytes []byte) (tls.ClientHelloSpec, error) {
+	if len(helloBytes) == 0 {
+		logf("DEBUG", "tls: no captured ClientHello; using fallback Chrome spec")
+		return fallbackClientHelloSpec()
+	}
+	return clientHelloSpecFromCapture(helloBytes)
+}
+
+// noResumeCache refuses to offer a cached ticket for a single handshake but
+// still stores the new ticket the origin issues.  Used for resume=off so the
+// sidecar does a full handshake when the browser did, while keeping the cache
+// warm for the next connection.
+type noResumeCache struct {
+	underlying tls.ClientSessionCache
+}
+
+func (c noResumeCache) Get(string) (*tls.ClientSessionState, bool) {
+	return nil, false
+}
+
+func (c noResumeCache) Put(key string, state *tls.ClientSessionState) {
+	if c.underlying != nil {
+		c.underlying.Put(key, state)
+	}
+}
+
 // ---------------------------------------------------------------------------
 
-// chromeHandshake wraps an existing TCP connection in a utls.UConn
-// configured to replicate Chrome's ClientHello byte-for-byte.
+// tlsHandshake wraps an existing TCP connection in a utls.UConn whose
+// ClientHello is built from the browser's captured hello.  The function is
+// browser-agnostic: the captured bytes are the source of truth.
 //
-// HelloChrome_Auto tracks the latest stable Chrome release, including
-// GREASE values, extension ordering, cipher suites, key-share groups
-// (X25519MLKEM768 as of Chrome 131+), ECH, ALPS, and
-// compress_certificate.
-//
-// ALPN is always [h2, http/1.1] — Chrome's default.  We intentionally
-// do NOT modify the ALPN list because changing it would alter the
-// JA3/JA4 fingerprint hash, defeating the whole purpose.
-//
-// Returns the utls connection, the negotiated ALPN string, and any
-// error.  On error the connection is closed and the caller must NOT
-// close it again (utls.UConn.Close releases internal state).
-func chromeHandshake(ctx context.Context, conn net.Conn, hostname string, insecure bool, cache tls.ClientSessionCache) (*tls.UConn, string, error) {
-	logf("DEBUG", "tls: starting Chrome handshake with %s", hostname)
+// Returns the utls connection, the negotiated ALPN string, whether the
+// origin handshake resumed, and any error.  On error the connection is
+// closed and the caller must NOT close it again (utls.UConn.Close releases
+// internal state).
+func tlsHandshake(
+	ctx context.Context,
+	conn net.Conn,
+	hostname string,
+	insecure bool,
+	cache tls.ClientSessionCache,
+	helloBytes []byte,
+	resume bool,
+) (*tls.UConn, string, bool, error) {
+	if !resume && cache != nil {
+		cache = noResumeCache{underlying: cache}
+	}
+
+	logf("DEBUG", "tls: starting handshake with %s (capture=%t resume=%t)",
+		hostname, len(helloBytes) > 0, resume)
 	uconn := tls.UClient(conn, &tls.Config{
 		ServerName:         hostname,
 		InsecureSkipVerify: insecure,
@@ -578,25 +678,19 @@ func chromeHandshake(ctx context.Context, conn net.Conn, hostname string, insecu
 		// scope key; see sessionCacheStore.
 		ClientSessionCache: cache,
 		// Omit the appended pre_shared_key extension when there is no cached
-		// ticket to offer, instead of erroring on the empty PSK.  This makes
-		// a first (or no-sid) hello match a real Chrome first hello, while a
-		// resuming hello carries the PSK — see chromeClientHelloSpec.
+		// ticket to offer, instead of erroring on the empty PSK.  A first
+		// hello looks fresh; a resumed hello carries the PSK.
 		OmitEmptyPsk: true,
 	}, tls.HelloCustom)
 
-	// Apply the Chrome fingerprint as an explicit spec with a real PSK
-	// extension appended, rather than the bare HelloChrome_Auto preset —
-	// the preset cannot resume (see chromeClientHelloSpec for why).  A fresh
-	// spec is built per handshake because ApplyPreset binds per-connection
-	// state onto the extension objects.
-	spec, err := chromeClientHelloSpec()
+	spec, err := clientHelloSpec(helloBytes)
 	if err != nil {
 		conn.Close()
-		return nil, "", fmt.Errorf("build chrome spec %s: %w", hostname, err)
+		return nil, "", false, fmt.Errorf("build client hello spec %s: %w", hostname, err)
 	}
 	if err := uconn.ApplyPreset(&spec); err != nil {
 		conn.Close()
-		return nil, "", fmt.Errorf("apply chrome spec %s: %w", hostname, err)
+		return nil, "", false, fmt.Errorf("apply client hello spec %s: %w", hostname, err)
 	}
 
 	if deadline, ok := ctx.Deadline(); ok {
@@ -607,7 +701,7 @@ func chromeHandshake(ctx context.Context, conn net.Conn, hostname string, insecu
 		metrics.TLSErrors.Add(1)
 		logf("WARN", "tls: handshake failed with %s: %v", hostname, err)
 		uconn.Close() // releases utls internal state + underlying conn
-		return nil, "", fmt.Errorf("tls handshake %s: %w", hostname, err)
+		return nil, "", false, fmt.Errorf("tls handshake %s: %w", hostname, err)
 	}
 	metrics.TLSHandshakes.Add(1)
 
@@ -621,7 +715,7 @@ func chromeHandshake(ctx context.Context, conn net.Conn, hostname string, insecu
 	}
 	logf("DEBUG", "tls: handshake complete with %s: alpn=%s resumed=%v version=0x%04x cipher=0x%04x",
 		hostname, alpn, state.DidResume, state.Version, state.CipherSuite)
-	return uconn, alpn, nil
+	return uconn, alpn, state.DidResume, nil
 }
 
 // ---------------------------------------------------------------------------
@@ -668,44 +762,44 @@ func handleConn(conn net.Conn, cfg Config) {
 	}
 
 	switch strings.ToUpper(fields[0]) {
-		case "PING":
-			writeResp(conn, cfg, "PONG\n")
-			conn.Close()
+	case "PING":
+		writeResp(conn, cfg, "PONG\n")
+		conn.Close()
 
-		case "STATS":
-			data, _ := json.Marshal(metrics.Snapshot())
-			writeResp(conn, cfg, string(data)+"\n")
-			conn.Close()
+	case "STATS":
+		data, _ := json.Marshal(metrics.Snapshot())
+		writeResp(conn, cfg, string(data)+"\n")
+		conn.Close()
 
-		case "CLOSESESSION":
-			// CLOSESESSION sid=<hex> — drop a finished session's cached
-			// resumption tickets (across all exits) so they don't linger.
-			// Control plane; doesn't touch connection counters.
-			var sid string
-			for _, f := range fields[1:] {
-				if strings.HasPrefix(f, "sid=") {
-					sid = strings.TrimPrefix(f, "sid=")
-				}
+	case "CLOSESESSION":
+		// CLOSESESSION sid=<hex> — drop a finished session's cached
+		// resumption tickets (across all exits) so they don't linger.
+		// Control plane; doesn't touch connection counters.
+		var sid string
+		for _, f := range fields[1:] {
+			if strings.HasPrefix(f, "sid=") {
+				sid = strings.TrimPrefix(f, "sid=")
 			}
-			if sid != "" {
-				sessionCaches.dropSession(sid)
-			}
-			writeResp(conn, cfg, "OK\n")
-			conn.Close()
+		}
+		if sid != "" {
+			sessionCaches.dropSession(sid)
+		}
+		writeResp(conn, cfg, "OK\n")
+		conn.Close()
 
-		case "CONNECT":
-			// Only CONNECT increments metrics — PING/STATS are control
-			// plane and shouldn't inflate the connection counters.
-			metrics.ActiveConns.Add(1)
-			metrics.TotalConns.Add(1)
-			doConnect(conn, reader, fields, cfg)
-			// doConnect closes conn via pipe() or on error path
-			metrics.ActiveConns.Add(-1)
+	case "CONNECT":
+		// Only CONNECT increments metrics — PING/STATS are control
+		// plane and shouldn't inflate the connection counters.
+		metrics.ActiveConns.Add(1)
+		metrics.TotalConns.Add(1)
+		doConnect(conn, reader, fields, cfg)
+		// doConnect closes conn via pipe() or on error path
+		metrics.ActiveConns.Add(-1)
 
-		default:
-			logf("WARN", "handleConn: unknown command %q from %s", fields[0], conn.RemoteAddr())
-			writeResp(conn, cfg, fmt.Sprintf("ERR unknown command: %s\n", fields[0]))
-			conn.Close()
+	default:
+		logf("WARN", "handleConn: unknown command %q from %s", fields[0], conn.RemoteAddr())
+		writeResp(conn, cfg, fmt.Sprintf("ERR unknown command: %s\n", fields[0]))
+		conn.Close()
 	}
 }
 
@@ -807,10 +901,10 @@ func parseSOCKS5Proxy(raw string) (socks5Proxy, error) {
 }
 
 // doConnect handles the CONNECT command:
-//  1. Parse target host:port and optional SOCKS5 proxy URL
+//  1. Parse target host:port and optional SOCKS5 proxy URL / captured hello
 //  2. Establish TCP connection (direct or via SOCKS5)
-//  3. Perform Chrome-fingerprinted TLS handshake
-//  4. Report negotiated ALPN to the Python side
+//  3. Perform TLS handshake using the browser's captured ClientHello
+//  4. Report negotiated ALPN and resumption state to the Python side
 //  5. Enter bidirectional plaintext pipe
 func doConnect(conn net.Conn, reader *bufio.Reader, fields []string, cfg Config) {
 	defer func() {
@@ -834,14 +928,19 @@ func doConnect(conn net.Conn, reader *bufio.Reader, fields []string, cfg Config)
 	var socksProxy socks5Proxy
 	var haveProxy bool
 	// Parse optional trailing tokens after the target: a SOCKS5 proxy URL
-	// (positional) and/or a session id ("sid=<hex>", labelled).  Order is
-	// irrelevant, and a client that sends neither still works — so this is
-	// backward compatible with the old "CONNECT host:port [proxy]" form.
-	var rawProxy, sessionID string
+	// (positional), a session id ("sid=<hex>"), a resumption policy
+	// ("resume=auto|off"), and the browser's captured ClientHello
+	// ("hello=<base64 TLS record>").  Order is irrelevant.
+	var rawProxy, sessionID, helloBase64, resumeMode string
 	for _, f := range fields[2:] {
-		if strings.HasPrefix(f, "sid=") {
+		switch {
+		case strings.HasPrefix(f, "sid="):
 			sessionID = strings.TrimPrefix(f, "sid=")
-		} else if rawProxy == "" {
+		case strings.HasPrefix(f, "hello="):
+			helloBase64 = strings.TrimPrefix(f, "hello=")
+		case strings.HasPrefix(f, "resume="):
+			resumeMode = strings.TrimPrefix(f, "resume=")
+		case rawProxy == "":
 			rawProxy = f
 		}
 	}
@@ -854,6 +953,29 @@ func doConnect(conn net.Conn, reader *bufio.Reader, fields []string, cfg Config)
 		}
 		haveProxy = true
 	}
+
+	// "hello" is the full TLS record from the browser's ClientHello.  It is
+	// the source of the upstream fingerprint; no browser-specific preset is
+	// involved.  Missing hello is tolerated for backward compatibility and
+	// falls back to the Chrome preset inside clientHelloSpec().
+	var helloBytes []byte
+	if helloBase64 != "" {
+		helloBytes, err = base64.StdEncoding.DecodeString(helloBase64)
+		if err != nil {
+			writeResp(conn, cfg, "ERR invalid hello capture\n")
+			return
+		}
+		if len(helloBytes) > maxCommandLineLen {
+			writeResp(conn, cfg, "ERR hello capture too large\n")
+			return
+		}
+	}
+
+	// resumption policy: "auto" may use the sidecar's own origin ticket;
+	// "off" forces a full handshake but still caches the new ticket.  The
+	// browser's captured PSK is never used here — it belongs to the
+	// browser↔MITM session, not to this origin connection.
+	resume := resumeMode != "off"
 
 	ctx, cancel := context.WithTimeout(context.Background(), cfg.ConnectTimeout)
 	defer cancel()
@@ -885,11 +1007,17 @@ func doConnect(conn net.Conn, reader *bufio.Reader, fields []string, cfg Config)
 		scopeCache = sessionCaches.get(sessionID + "|" + exit)
 	}
 
-	tlsConn, alpn, err := chromeHandshake(ctx, targetConn, host, cfg.Insecure, scopeCache)
+	tlsConn, alpn, resumed, err := tlsHandshake(
+		ctx, targetConn, host, cfg.Insecure, scopeCache, helloBytes, resume,
+	)
 	if err != nil {
 		logf("WARN", "connect: TLS failed for %s: %v", target, err)
 		writeResp(conn, cfg, fmt.Sprintf("ERR %s\n", err))
-		return // chromeHandshake already closed targetConn
+		return // tlsHandshake already closed targetConn
+	}
+	resumedCode := 0
+	if resumed {
+		resumedCode = 1
 	}
 	defer func() {
 		if tlsConn != nil {
@@ -897,7 +1025,7 @@ func doConnect(conn net.Conn, reader *bufio.Reader, fields []string, cfg Config)
 		}
 	}()
 
-	if err := writeResp(conn, cfg, fmt.Sprintf("OK %s\n", alpn)); err != nil {
+	if err := writeResp(conn, cfg, fmt.Sprintf("OK %s resumed=%d\n", alpn, resumedCode)); err != nil {
 		logf("WARN", "connect: failed to send OK to client for %s: %v", target, err)
 		return
 	}
@@ -1089,16 +1217,16 @@ func main() {
 	var wg sync.WaitGroup
 
 	cfg := Config{
-		ListenAddr:		*addr,
-		ReadTimeout:	5 * time.Second,
-		WriteTimeout:	5 * time.Second,
-		ConnectTimeout:	*connectTimeout,
-		IdleTimeout:	*idleTimeout,
-		BufferSize:		*bufSize,
-		MaxConns:		*maxConns,
-		Insecure:		*insecure,
-		ShutdownCh:		shutdownCh,
-		PipeWriteTimeout:	10 * time.Second,
+		ListenAddr:       *addr,
+		ReadTimeout:      5 * time.Second,
+		WriteTimeout:     5 * time.Second,
+		ConnectTimeout:   *connectTimeout,
+		IdleTimeout:      *idleTimeout,
+		BufferSize:       *bufSize,
+		MaxConns:         *maxConns,
+		Insecure:         *insecure,
+		ShutdownCh:       shutdownCh,
+		PipeWriteTimeout: 10 * time.Second,
 	}
 
 	if cfg.Insecure {
@@ -1118,7 +1246,7 @@ func main() {
 	fmt.Printf("READY %s\n", boundAddr)
 	os.Stdout.Sync()
 
-	logf("INFO", "TLS sidecar on %s (abstract UDS, Chrome fingerprint, utls)", boundAddr)
+	logf("INFO", "TLS sidecar on %s (abstract UDS, captured browser ClientHello, utls)", boundAddr)
 
 	// --- Graceful shutdown on SIGTERM/SIGINT ---
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -1154,14 +1282,14 @@ func main() {
 		if connSem != nil {
 			// Non-blocking acquire: reject immediately if at capacity.
 			select {
-				case connSem <- struct{}{}:
-					// Acquired — will be released when handleConn returns.
-				default:
-					logf("WARN", "accept: max connections (%d) reached, rejecting %s",
-						cfg.MaxConns, conn.RemoteAddr())
-					writeResp(conn, cfg, "ERR max connections reached\n")
-					conn.Close()
-					continue
+			case connSem <- struct{}{}:
+				// Acquired — will be released when handleConn returns.
+			default:
+				logf("WARN", "accept: max connections (%d) reached, rejecting %s",
+					cfg.MaxConns, conn.RemoteAddr())
+				writeResp(conn, cfg, "ERR max connections reached\n")
+				conn.Close()
+				continue
 			}
 			wg.Add(1)
 			go func() {
