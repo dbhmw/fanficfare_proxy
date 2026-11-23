@@ -292,11 +292,30 @@ async def peek_client_hello(
     if sock is None:
         return None
 
+    # asyncio exposes a TransportSocket wrapper, not a raw socket.  It has
+    # fileno()/dup() but no recv(), so duplicate the descriptor for the
+    # non-consuming MSG_PEEK.  A dup() shares the same socket receive queue:
+    # peeking through it does not consume bytes from the transport.
+    peek_sock = sock
+    duplicated = False
+    if not hasattr(peek_sock, "recv"):
+        dup = getattr(peek_sock, "dup", None)
+        if dup is None:
+            logger.debug("transport socket has no recv()/dup(); cannot capture ClientHello")
+            return None
+        try:
+            peek_sock = dup()
+            peek_sock.setblocking(False)
+            duplicated = True
+        except OSError as e:
+            logger.debug("could not duplicate transport socket: %s", e)
+            return None
+
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout
 
     try:
-        data = await _peek_at_least(sock, loop, deadline, 5)
+        data = await _peek_at_least(peek_sock, loop, deadline, 5)
         if data[0] != TLS_RECORD_HANDSHAKE:
             logger.debug("first TLS record is not a handshake: 0x%02x", data[0])
             return None
@@ -307,14 +326,14 @@ async def peek_client_hello(
         while True:
             need = offset + 5
             if len(data) < need:
-                data = await _peek_at_least(sock, loop, deadline, need)
+                data = await _peek_at_least(peek_sock, loop, deadline, need)
             if data[offset] != TLS_RECORD_HANDSHAKE:
                 logger.debug("TLS record %d is not a handshake", offset)
                 return None
             record_len = int.from_bytes(data[offset + 3:offset + 5], "big")
             record_end = offset + 5 + record_len
             if len(data) < record_end:
-                data = await _peek_at_least(sock, loop, deadline, record_end)
+                data = await _peek_at_least(peek_sock, loop, deadline, record_end)
 
             handshake.extend(data[offset + 5:record_end])
             offset = record_end
@@ -343,3 +362,9 @@ async def peek_client_hello(
     except Exception as e:
         logger.warning("could not capture TLS ClientHello: %s: %s", type(e).__name__, e)
         return None
+    finally:
+        if duplicated:
+            try:
+                peek_sock.close()
+            except OSError:
+                pass
