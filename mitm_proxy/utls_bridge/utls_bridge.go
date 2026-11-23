@@ -12,8 +12,9 @@
 // groups, ALPN, and (where supported) ECH/ALPS/compress_certificate.
 //
 // The capture is browser-agnostic: Firefox, Chrome, or anything else that
-// speaks TLS is handled by the same path.  The HelloChrome_Auto preset is
-// only a fallback for clients that do not send a captured hello.
+// speaks TLS is handled by the same path.  There is no browser preset: a
+// connection without a captured hello is refused rather than silently
+// presenting the wrong browser's fingerprint.
 //
 // # Architecture
 //
@@ -531,19 +532,6 @@ func dialSOCKS5(ctx context.Context, p socks5Proxy, targetHost string, targetPor
 // Captured-ClientHello TLS handshake
 // ---------------------------------------------------------------------------
 
-// fallbackClientHelloSpec is used only when the Python side could not
-// capture the browser's ClientHello (e.g. an old client or a non-TLS
-// probe).  It preserves the previous Chrome behaviour so existing callers
-// keep working; normal connections use the captured browser hello.
-func fallbackClientHelloSpec() (tls.ClientHelloSpec, error) {
-	spec, err := tls.UTLSIdToSpec(tls.HelloChrome_Auto)
-	if err != nil {
-		return spec, err
-	}
-	spec.Extensions = append(spec.Extensions, &tls.UtlsPreSharedKeyExtension{})
-	return spec, nil
-}
-
 // specSupportsTLS13 reports whether the captured spec advertises TLS 1.3.
 //
 // After FromRaw, TLSVersMax is zero whenever a supported_versions
@@ -620,8 +608,9 @@ func clientHelloSpecFromCapture(raw []byte) (tls.ClientHelloSpec, error) {
 
 func clientHelloSpec(helloBytes []byte) (tls.ClientHelloSpec, error) {
 	if len(helloBytes) == 0 {
-		logf("DEBUG", "tls: no captured ClientHello; using fallback Chrome spec")
-		return fallbackClientHelloSpec()
+		return tls.ClientHelloSpec{}, errors.New(
+			"no captured ClientHello; refusing to guess a browser fingerprint",
+		)
 	}
 	return clientHelloSpecFromCapture(helloBytes)
 }
@@ -956,8 +945,8 @@ func doConnect(conn net.Conn, reader *bufio.Reader, fields []string, cfg Config)
 
 	// "hello" is the full TLS record from the browser's ClientHello.  It is
 	// the source of the upstream fingerprint; no browser-specific preset is
-	// involved.  Missing hello is tolerated for backward compatibility and
-	// falls back to the Chrome preset inside clientHelloSpec().
+	// involved.  A connection without it is rejected rather than guessing a
+	// browser identity.
 	var helloBytes []byte
 	if helloBase64 != "" {
 		helloBytes, err = base64.StdEncoding.DecodeString(helloBase64)
