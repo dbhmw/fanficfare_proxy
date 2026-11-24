@@ -13,8 +13,8 @@ from selenium_driverless.types.by import By
 from selenium_driverless.types.target import Target
 from selenium_driverless.types.webelement import NoSuchElementException, WebElement
 from selenium_driverless.types.deserialize import StaleJSRemoteObjReference
-from cdp_socket.exceptions import CDPError
-from websockets.exceptions import ConnectionClosedError
+from cdp_socket.exceptions import CDPError, SocketExcitedError
+from websockets.exceptions import ConnectionClosed
 
 from mitm_proxy import (
     ProxyError,
@@ -801,8 +801,13 @@ class DriverlessHandle:
                 logger.warning("Captcha solve attempt failed: %s", e)
             finally:
                 await asyncio.sleep(random.randint(1, 3))
+
+            try:
                 await tab.refresh()
-                await self.page_loaded(tab)
+            except (SocketExcitedError, ConnectionClosed) as e:
+                logger.warning("CDP socket closed during captcha refresh: %s", e)
+                return await self.cloudflare_captcha_checked(tab=tab)
+            await self.page_loaded(tab)
 
             try:
                 await tab.find_element(
@@ -888,6 +893,10 @@ class DriverlessHandle:
         except StaleJSRemoteObjReference as e:
             logger.warning(str(e))
             await asyncio.sleep(2)
+            return await self.page_loaded(tab, n+1)
+        except (SocketExcitedError, ConnectionClosed) as e:
+            logger.warning(e)
+            await asyncio.sleep(0.5)
             return await self.page_loaded(tab, n+1)
         if state != "complete":
             logger.warning("Page failed to load in time")
@@ -1202,9 +1211,16 @@ class DriverlessHandle:
                 self.img_workaround = True
                 request["headers"].pop('Referer', None)
                 continue
-            except ConnectionClosedError:
-                logger.warning("Chrome exception, recovery attempt.")
-                await self.drivenbrowser.broken_browser(drivenbrowser_id)
+            except (ConnectionClosed, SocketExcitedError) as e:
+                logger.warning(
+                    "Chrome CDP socket closed (%s: %s), recovery attempt.",
+                    type(e).__name__, e,
+                )
+                try:
+                    await self.drivenbrowser.broken_browser(drivenbrowser_id)
+                except Exception as cleanup_error:
+                    logger.warning("broken_browser cleanup failed (%s: %s) dropping context", type(cleanup_error).__name__, cleanup_error)
+                    await self.drivenbrowser.reset_dead_browser(self.drivenbrowser.current_id)
                 tab, drivenbrowser_id = await self.drivenbrowser.get_tab(self.requestid)
                 continue
 

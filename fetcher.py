@@ -19,7 +19,9 @@ from http.cookiejar import CookieJar, Cookie
 from selenium_driverless import webdriver
 from selenium_driverless.types.target import Target
 from selenium_driverless.types.context import Context
-from websockets.exceptions import ConnectionClosedError
+from websockets.exceptions import ConnectionClosed
+from cdp_socket.exceptions import SocketExcitedError
+_CDP_CLOSED_EXCEPTIONS = (ConnectionClosed, SocketExcitedError, EOFError)
 
 # All of this shit just to get a plain png out of the websites
 from cryptography.hazmat.primitives import hashes, serialization
@@ -745,30 +747,37 @@ class DrivenBrowser:
         if not self.context:
             logger.warning("No context, shutdown?")
             return
-        if tab:
-            target_id = tab.id
+        try:
+            if tab:
+                target_id = tab.id
 
-            try:
-                await tab.execute_cdp_cmd("Page.close", {}, timeout=5)
-            except Exception as e:
-                logger.debug(e)
                 try:
-                    await tab.execute_cdp_cmd("Target.closeTarget", {"targetId": target_id}, timeout=5)
+                    await tab.execute_cdp_cmd("Page.close", {}, timeout=5)
                 except Exception as e:
-                    logger.warning(e)
-                try:
-                    await self.context.execute_cdp_cmd("Target.closeTarget", {"targetId": target_id}, timeout=5)
-                except Exception as e:
-                    logger.warning(e)
-                try:
-                    await tab.base_target.execute_cdp_cmd("Target.closeTarget", {"targetId": target_id}, timeout=5)
-                except Exception as e:
-                    logger.warning(e)
-        else:
-            logger.debug("Requestid not found. Chrome was destroyed?")
+                    logger.debug(e)
+                    try:
+                        await tab.execute_cdp_cmd("Target.closeTarget", {"targetId": target_id}, timeout=5)
+                    except Exception as e:
+                        logger.warning(e)
+                    try:
+                        await self.context.execute_cdp_cmd("Target.closeTarget", {"targetId": target_id}, timeout=5)
+                    except Exception as e:
+                        logger.warning(e)
+                    try:
+                        await tab.base_target.execute_cdp_cmd("Target.closeTarget", {"targetId": target_id}, timeout=5)
+                    except Exception as e:
+                        logger.warning(e)
+            else:
+                logger.debug("Requestid not found. Chrome was destroyed?")
 
-        if len(await self.context.window_handles) > int(used*2):
-            await self.broken_browser(self.current_id)
+            if len(await self.context.window_handles) > int(used*2):
+                await self.broken_browser(self.current_id)
+        except _CDP_CLOSED_EXCEPTIONS as e:
+            logger.warning(
+                "CDP socket closed while destroying tab for %s: %s: %s",
+                self.session, type(e).__name__, e,
+            )
+            await self.reset_dead_browser(self.current_id)
 
     async def mitm_shutdown(self) -> None:
         """Stop the proxy server"""
@@ -829,6 +838,50 @@ class DrivenBrowser:
                 logger.debug("Could not restore cookie %s: %s",
                              cookie.get("name", "?"), e)
         logger.info("Restored %d/%d cookies for %s", restored, len(cookies), self.session)
+
+    async def reset_dead_browser(self, current_id: int) -> None:
+        """Drop local state when the CDP socket is already dead.
+
+        A dead websocket cannot dispose its browser context via CDP.  Every
+        command would just raise again, so clear the references first and
+        rotate the generation to stop concurrent callers from reusing the
+        dead context.  The next get_tab()/get_browser() rebuilds through
+        BrowserController's health check.
+
+        Local cleanup is best-effort: a failure here must not escape and
+        leave the session unable to recover.
+        """
+        if current_id != self.current_id:
+            return
+
+        if self.current_id >= 0:
+            new_id = random.randint(1, 1000)
+            while new_id == self.current_id:
+                new_id = random.randint(1, 1000)
+            self.current_id = new_id
+
+        async with self._context_lock:
+            context = self.context
+            self.context = None
+            self.sessiontabs.clear()
+
+        if context is not None:
+            try:
+                await asyncio.wait_for(context.close(), timeout=5.0)
+            except Exception as e:
+                logger.debug("Dead context close ignored: %s", e)
+
+        try:
+            await self.clear_downloads()
+        except Exception as e:
+            logger.debug("Clear downloads after dead browser: %s", e)
+
+        try:
+            await asyncio.wait_for(self.close_proxy_handlers(), timeout=5.0)
+        except Exception as e:
+            logger.warning("Close proxy handlers after dead browser: %s", e)
+
+        logger.warning("Dropped dead CDP browser state for session %s", self.session)
 
     async def destroy_driver(self, current_id: int) -> None:
         if current_id != self.current_id:

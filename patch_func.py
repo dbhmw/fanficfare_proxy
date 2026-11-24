@@ -6,6 +6,8 @@ import inspect
 import sys
 import types
 import websockets
+import websockets.protocol
+from websockets.exceptions import ConnectionClosed
 from typing import Any
 from cdp_socket.socket import SingleCDPSocket
 from cdp_socket.exceptions import SocketExcitedError,CDPError
@@ -17,47 +19,125 @@ from selenium_driverless.webdriver import Chrome
 from selenium_driverless.types.options import Options as ChromeOptions
 from selenium_driverless import EXC_HANDLER
 
+def _consume_future_exception(fut: asyncio.Future) -> None:
+    """Retrieve an exception we set on an unawaited future.
+
+    Without this, asyncio logs "Future exception was never retrieved" and
+    keeps the exception (and its traceback) alive until GC.
+    """
+    try:
+        fut.exception()
+    except (asyncio.CancelledError, Exception):
+        pass
+
+
+def _fail_pending(sock: SingleCDPSocket, exc: BaseException) -> None:
+    """Wake every pending exec() once the CDP websocket is gone.
+
+    Without this, concurrent exec() calls sit on futures until their
+    individual timeouts, even though no response can ever arrive.
+    """
+    responses = getattr(sock, "_responses", None)
+    if responses is None:
+        return
+    for _id, fut in list(responses.items()):
+        if not fut.done():
+            fut.set_exception(exc)
+            fut.add_done_callback(_consume_future_exception)
+        responses.pop(_id, None)
+
+
+async def _shutdown_socket(
+    sock: SingleCDPSocket,
+    exc: BaseException,
+    code: int = 1000,
+    reason: str = "",
+) -> None:
+    """Close a CDP socket and clear every piece of per-connection state.
+
+    A closed CDP websocket cannot answer any more commands.  Cancelling the
+    receive task, closing the websocket, and failing pending responses keeps
+    the driver from holding a dead socket and a set of futures forever.
+    """
+    task = getattr(sock, "_task", None)
+    if task is not None and task is not asyncio.current_task():
+        if not task.done():
+            task.cancel()
+        try:
+            # Bound the wait: a receive task stuck in a callback must not
+            # hold the caller forever while it is being torn down.
+            await asyncio.wait_for(task, timeout=2.0)
+        except (asyncio.CancelledError, asyncio.TimeoutError, Exception):
+            pass
+
+    ws = getattr(sock, "_ws", None)
+    try:
+        if ws is not None and getattr(ws, "state", None) == websockets.protocol.State.OPEN:
+            await asyncio.wait_for(ws.close(code=code, reason=reason), timeout=2.0)
+    except Exception:
+        # The socket is already unusable; there is nothing useful to do
+        # with a close failure here.
+        pass
+
+    sock._exc = exc
+    _fail_pending(sock, exc)
+
+
 # 1. Patch exec to aggressively clean up futures
 _orig_exec = SingleCDPSocket.exec
 async def _patched_exec(self, method, params=None, timeout=2):
-    _id = await self.send(method=method, params=params)
+    # send() is outside the original try block, so a dead websocket could
+    # escape without cancelling the receive task or waking other waiters.
+    try:
+        _id = await self.send(method=method, params=params)
+    except (ConnectionClosed, EOFError) as e:
+        await _shutdown_socket(self, e)
+        raise
+
     fut = self._responses[_id]
     try:
         return await asyncio.wait_for(fut, timeout=timeout)
     except asyncio.TimeoutError:
         if self._task.done():
             if self._exc:
-                self._exc.__traceback__ = None
-                raise type(self._exc)(*self._exc.args) from None
-            if self._task._exception:
-                src = self._task._exception
-                src.__traceback__ = None
-                raise type(src)(*src.args) from None
-            raise SocketExcitedError("socket coroutine exited without exception") from None
+                exc = self._exc
+            elif self._task._exception:
+                exc = self._task._exception
+            else:
+                exc = SocketExcitedError("socket coroutine exited without exception")
+            await _shutdown_socket(self, exc)
+            # Do not reconstruct arbitrary exception types: some websockets
+            # exceptions have non-standard constructors.  Clearing the
+            # traceback is enough to release the frames.
+            exc.__traceback__ = None
+            raise exc from None
         raise asyncio.TimeoutError(
             f'got no response for method: "{method}", params: {params}'
             f"\nwithin {timeout} seconds") from None
     except CDPError as e:
         e.__traceback__ = None
-        raise CDPError(*e.args) from None
+        raise e from None
     finally:
         self._responses.pop(_id, None)
         fut = None
 SingleCDPSocket.exec = _patched_exec
 
 
-# 2. Patch close to clear all internal state
+# 2. Patch close to clear all internal state.
+#
+# The original close() only closes the websocket.  It leaves the receive
+# task and any pending response futures alive, so a caller that closes a
+# dead/broken socket can leave exec() waiters blocked until their timeouts.
+# _shutdown_socket() cancels the task, closes the websocket, and fails every
+# pending future.
 _orig_close = SingleCDPSocket.close
 async def _patched_close(self, code=1000, reason=''):
-    if self._ws.state == websockets.protocol.State.OPEN:
-        try:
-            await self._ws.close(code=code, reason=reason)
-        except AttributeError as e:
-            if e.args[0] == "'NoneType' object has no attribute 'encode'":
-                # closed
-                pass
-            else:
-                raise e
+    await _shutdown_socket(
+        self,
+        SocketExcitedError("CDP socket closed"),
+        code=code,
+        reason=reason,
+    )
 SingleCDPSocket.close = _patched_close
 
 
