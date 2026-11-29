@@ -801,8 +801,8 @@ class DefaultPolicy:
         {"rtt", "ect", "downlink", "device-memory", "viewport-width", "dpr"}
     )
 
-    # Prefix-based stripping (sec-ch-*, proxy-*)
-    STRIP_PREFIXES: tuple[str, ...] = ("sec-ch-", "proxy-")
+    # Prefix-based stripping (proxy-*)
+    STRIP_PREFIXES: tuple[str, ...] = ("proxy-",)
 
     # Note: HTTP/2's forbidden connection-level headers are enforced by the
     # h2 handler at serialise time (``_http2._H2_FORBIDDEN``), not here —

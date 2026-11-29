@@ -1272,7 +1272,7 @@ class CffiHandle:
         if socks_address := self.cffi_fetcher.get_current_socks_proxy():
             proxy = {"all": "socks5h://"+socks_address}
 
-        headers = {"sec-ch-ua": None, "sec-ch-ua-mobile": None, "sec-ch-ua-platform": None, "user-agent": self.cffi_fetcher.chromes_user_agent}
+        headers = {"user-agent": self.cffi_fetcher.chromes_user_agent} # "sec-ch-ua": None, "sec-ch-ua-mobile": None, "sec-ch-ua-platform": None, 
         if ref := request["headers"].get('Referer'):
             headers['Referer'] = ref
 
@@ -1298,7 +1298,7 @@ class CffiHandle:
         params: dict[str, str] = json.loads(request["parameters"])
         logger.info(f"Cffi POST {request["url"]}")
 
-        headers = {'Referer': request["url"], "sec-ch-ua": None, "sec-ch-ua-mobile": None, "sec-ch-ua-platform": None, "user-agent": self.cffi_fetcher.chromes_user_agent}
+        headers = {'Referer': request["url"], "user-agent": self.cffi_fetcher.chromes_user_agent} #, "sec-ch-ua": None, "sec-ch-ua-mobile": None, "sec-ch-ua-platform": None,
 
         response = await session.post(request["url"], headers=headers, impersonate="chrome152", data=params)
 

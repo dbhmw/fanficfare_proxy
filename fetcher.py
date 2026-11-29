@@ -12,6 +12,7 @@ import base64
 import traceback
 import sys
 import logging
+# import re
 
 import curl_cffi
 from http.cookiejar import CookieJar, Cookie
@@ -104,30 +105,59 @@ class DownloadProgressParams(TypedDict):
     state: Literal['inProgress', 'completed']
     filePath: NotRequired[str]
 
+
 class NoRedirectPolicy(DefaultPolicy):
     REDIRECTS = {301, 302, 303, 307, 308}
+
+    # GREASE = " (:-./);=?_"
+    # VERSIONS = ("8", "99", "24")
+    # ORDERS = ((0, 1, 2), (0, 2, 1), (1, 0, 2), (2, 0, 1), (1, 2, 0), (2, 1, 0))
+    LOW_ENTROPY_CH = {b"sec-ch-ua", b"sec-ch-ua-mobile", b"sec-ch-ua-platform"}
+
+    # @staticmethod
+    # def chrome_ua_ch(major: int) -> str:
+    #     brands = (
+    #         (f"Not{NoRedirectPolicy.GREASE[major % 11]}A{NoRedirectPolicy.GREASE[(major + 1) % 11]}Brand", NoRedirectPolicy.VERSIONS[major % 3]),
+    #         ("Chromium", str(major)),
+    #         ("Google Chrome", str(major)),
+    #     )
+    #     return ", ".join(f'"{brands[i][0]}";v="{brands[i][1]}"' for i in NoRedirectPolicy.ORDERS[major % 6])
 
     def transform_response_headers(self, url: str, headers: ResponseHeaders) -> ResponseHeaders:
         headers = super().transform_response_headers(url, headers)
 
         for name, rule in self._response_rules.items():
             if rule.matcher.matches(url):
-                if headers.status in self.REDIRECTS:
+                if headers.status in NoRedirectPolicy.REDIRECTS:
                     logger.debug("[Policy] Applying response rule %r for: %s", name, url)
                     headers.status = 299
                     headers.discard(b"location")
+
+        headers.discard(b"accept-ch")
+        headers.discard(b"critical-ch")
+
         return headers
 
-    def transform_request_headers(self,
-            url: str,
-            headers: RequestHeaders,
-        ) -> RequestHeaders:
+    def transform_request_headers(self, url: str, headers: RequestHeaders) -> RequestHeaders:
         headers = super().transform_request_headers(url, headers)
 
         for name, rule in self._request_rules.items():
             if rule.matcher.matches(url):
                 headers.insert_after(b"Sec-Fetch-Dest", b"Sec-Fetch-User", b"?1")
                 logger.debug("[Policy] Applying request rule %r for: %s", name, url)
+
+        # ua_ch = headers.get(b"sec-ch-ua") or b""
+        # m = re.search(rb'"Chromium";v="(\d+)"', ua_ch)
+        # if m and url.startswith("https://"):
+        #     headers[b"sec-ch-ua"] = NoRedirectPolicy.chrome_ua_ch(int(m.group(1)))
+
+        high = [
+            f"{k.decode('latin1')}={v.decode('latin1')}"
+            for k, v in headers.items()
+            if k.lower().startswith(b"sec-ch-") and k.lower() not in NoRedirectPolicy.LOW_ENTROPY_CH
+        ]
+        if high:
+            logger.error("High-entropy client hints forwarded to %s: %s", url, ", ".join(high))
 
         return headers
 
@@ -983,12 +1013,14 @@ class BrowserController:
         # _options.add_argument("--no-service-autorun")
         # _options.add_argument("--no-first-run")
         # _options.add_argument("--password-store=basic")
-        _options.add_argument("--disable-client-hints")
         _options.add_argument("--disable-notifications")
         _options.add_argument("--disable-infobars")
-        _options.add_argument("--disable-blink-features=AutomationControlled")
 
-        _options.add_argument("--enable-features=RemoveClientHints,ReduceUserAgentDataLinuxPlatformVersion")
+        _options.add_argument("--disable-blink-features=AutomationControlled")
+        _options.add_argument("--enable-features=ReduceUserAgentDataLinuxPlatformVersion") # RemoveClientHints,
+        #_options.add_argument("--disable-client-hints")
+        _options.add_argument("--use-fake-device-for-media-stream")
+
         _options.add_argument("--disk-cache-size=1")
         _options.add_argument("--media-cache-size=1")
         _options.add_argument("--disk-cache-dir=/dev/null")
