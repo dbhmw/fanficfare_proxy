@@ -1,9 +1,10 @@
 from __future__ import annotations
 import patch_func
 
-from typing import Optional, Literal, Any, TypedDict, TextIO, cast, Callable, NotRequired
+from typing import Optional, Literal, Any, TypedDict, TextIO, cast, Callable, NotRequired, AsyncIterator
 import asyncio, zlib, argparse, configparser, sys, signal, logging
 import ssl, base64, hashlib, json, re
+from contextlib import asynccontextmanager
 import weakref
 from xvfbwrapper import Xvfb
 from asyncio.sslproto import SSLProtocol
@@ -735,19 +736,20 @@ class DriverlessHandle:
 
             try:
                 shadow_document: Optional[WebElement] = await container.shadow_root
+                logger.debug(shadow_document)
                 if not shadow_document:
                     raise NoSuchElementException()
-                iframe: WebElement = await shadow_document.find_element(By.CSS_SELECTOR, "iframe", timeout=3)
+                iframe: WebElement = await shadow_document.find_element(By.CSS_SELECTOR, "iframe", timeout=4)
                 await iframe.scroll_to()
-                content_document: WebElement = await asyncio.wait_for(iframe.content_document, timeout=8)
-                body: WebElement = await content_document.find_element(By.CSS_SELECTOR, "body", timeout=2)
+                content_document: WebElement = await asyncio.wait_for(iframe.content_document, timeout=6)
+                body: WebElement = await content_document.find_element(By.CSS_SELECTOR, "body", timeout=4)
                 nested_shadow_document: Optional[WebElement] = await body.shadow_root
                 if not nested_shadow_document:
                     raise NoSuchElementException()
                 checkbox: WebElement = await nested_shadow_document.find_element(By.CSS_SELECTOR, "input[type='checkbox']", timeout=10)
             except Exception as e:
                 logger.warning("Failed to locate the elements: [%s]", str(e))
-                break
+                continue
 
             try:
                 for _ in range(6):
@@ -802,12 +804,13 @@ class DriverlessHandle:
             finally:
                 await asyncio.sleep(random.randint(1, 3))
 
-            try:
-                await tab.refresh()
-            except (SocketExcitedError, ConnectionClosed) as e:
-                logger.warning("CDP socket closed during captcha refresh: %s", e)
-                return await self.cloudflare_captcha_checked(tab=tab)
-            await self.page_loaded(tab)
+            async with self.managed_load(tab) as loaded:
+                try:
+                    await tab.refresh()
+                    await loaded
+                except (SocketExcitedError, ConnectionClosed) as e:
+                    logger.warning("CDP socket closed during captcha refresh: %s", e)
+                    return await self.cloudflare_captcha_checked(tab=tab)
 
             try:
                 await tab.find_element(
@@ -817,8 +820,10 @@ class DriverlessHandle:
                 )
             except NoSuchElementException:
                 return True
-            except TimeoutError as e:
+            except (TimeoutError, SocketExcitedError) as e:
                 logger.error(e)
+            except Exception as e:
+                logger.warning(e)
 
             if q > 1:
                 return False
@@ -827,8 +832,10 @@ class DriverlessHandle:
         return False
 
     async def yandex_captcha_checked(self, tab: Target) -> bool:
-        await tab.refresh()
-        await self.page_loaded(tab)
+        async with self.managed_load(tab) as loaded:
+            await tab.refresh()
+            await loaded
+
         try:
             iframe = await tab.find_element(By.XPATH, '//*[@id="checkbox-captcha-form"]/div[3]/div/iframe', timeout=6)
             iframe_rect = await iframe.rect
@@ -855,7 +862,6 @@ class DriverlessHandle:
         return False
 
     async def is_captcha(self, tab: Target, code: int) -> bool:
-        await self.page_loaded(tab)
         try:
             checkbox = await tab.find_element(
                 By.XPATH,
@@ -874,32 +880,62 @@ class DriverlessHandle:
             return True
         return False
 
-    async def page_loaded(self, tab: Target, n: int = 0) -> None:
-        state: str = "None"
-        if n > 10:
-            logger.warning("Page failed to load!")
-            return
+    async def page_loaded(self, tab: Target, timeout: float = 60.0) -> asyncio.Task[bool]:
+        if not tab._page_enabled:
+            await tab.execute_cdp_cmd("Page.enable")
+
+        loop = asyncio.get_running_loop()
+        loaded: asyncio.Future[None] = loop.create_future()
+
+        def on_load(_event: dict) -> None:
+            if not loaded.done():
+                logger.debug("loadEventFired SET!")
+                loaded.set_result(None)
+
+        await tab.add_cdp_listener("Page.loadEventFired", on_load)
+        logger.debug("Added listener loadEventFired")
+
+        async def finish() -> bool:
+            try:
+                await asyncio.wait_for(loaded, timeout=timeout)
+
+                deadline = loop.time() + timeout
+                while loop.time() < deadline:
+                    try:
+                        state = await tab.eval_async("return document.readyState")
+                        logger.debug("Page state: %s", state)
+                    except (StaleJSRemoteObjReference, TimeoutError):
+                        return True
+                    if state == "complete":
+                        return True
+                    await asyncio.sleep(0.5)
+
+                logger.warning("DOM did not reach readyState=complete")
+                return True
+            except asyncio.TimeoutError:
+                logger.warning("Page load timed out")
+                return False
+            except (SocketExcitedError, ConnectionClosed) as e:
+                logger.warning("CDP closed while waiting for page load: %s", e)
+                return False
+            finally:
+                try:
+                    await tab.remove_cdp_listener("Page.loadEventFired", on_load)
+                    logger.debug("Removed listener loadEventFired")
+                except Exception:
+                    pass
+
+        return asyncio.create_task(finish(), name="page_loaded")
+
+    @asynccontextmanager
+    async def managed_load(self, tab: Target, timeout: float = 60.0):
+        task = await self.page_loaded(tab, timeout)
         try:
-            state = await tab.eval_async("return document.readyState")
-            logger.debug(state)
-            for x in range(100):
-                if state == "complete":
-                    break
-                state = await tab.eval_async("return document.readyState")
-                await asyncio.sleep(0.2)
-                logger.debug((state, x))
-        except TimeoutError:
-            logger.warning("Timeout!")
-        except StaleJSRemoteObjReference as e:
-            logger.warning(str(e))
-            await asyncio.sleep(2)
-            return await self.page_loaded(tab, n+1)
-        except (SocketExcitedError, ConnectionClosed) as e:
-            logger.warning(e)
-            await asyncio.sleep(0.5)
-            return await self.page_loaded(tab, n+1)
-        if state != "complete":
-            logger.warning("Page failed to load in time")
+            yield task
+        finally:
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
     async def driverless_post(self, path: str, headers: dict[str, str], params: str, tab: Target) -> tuple[int, str, bytes, str]:
         # Tested only on inkbunny & AO3
@@ -908,8 +944,9 @@ class DriverlessHandle:
         #await tab.get("https://" + str(urllib_wantedurl[1]), wait_load=True)
         self.drivenbrowser.mitm_instance.set_stub_rule({path}, b"", name="stub_name")
         try:
-            await tab.get(path, wait_load=True)
-            await self.page_loaded(tab)
+            async with self.managed_load(tab, timeout=120) as loaded:
+                await tab.get(path, wait_load=True)
+                await loaded
         finally:
             # Drop the rule before the real POST
             self.drivenbrowser.mitm_instance.remove_stub_rule(name="stub_name")
@@ -1068,6 +1105,7 @@ class DriverlessHandle:
 
             try:
                 logger.info("URL: %s | Referer: %s", links[0], str(referer))
+                load_task = await self.page_loaded(tab, timeout=120)
 
                 async with self.drivenbrowser.mitm_instance.intercept(links) as cap:
                     req = asyncio.ensure_future(tab.get(links[0], referrer=referer, wait_load=False, timeout=self.timeout))
@@ -1105,6 +1143,8 @@ class DriverlessHandle:
                         logger.debug("Page stopped")
                     except Exception as e:
                         logger.debug("Stop error %s", str(e))
+                else:
+                    await load_task
 
             except CDPError as e:
                 logger.warning(e)
@@ -1130,6 +1170,9 @@ class DriverlessHandle:
                     req = None
                 if image == "True":
                     self.drivenbrowser.mitm_instance.remove_request_header_rule()
+                if not load_task.done():
+                    load_task.cancel()
+                await asyncio.gather(load_task, return_exceptions=True)
 
             if error != "None":
                 return status_code, content_type, source, error
