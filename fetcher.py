@@ -773,10 +773,7 @@ class DrivenBrowser:
             if len(await self.context.window_handles) > int(used*2):
                 await self.broken_browser(self.current_id)
         except _CDP_CLOSED_EXCEPTIONS as e:
-            logger.warning(
-                "CDP socket closed while destroying tab for %s: %s: %s",
-                self.session, type(e).__name__, e,
-            )
+            logger.warning("CDP socket closed while destroying tab for %s: %s: %s", self.session, type(e).__name__, e)
             await self.reset_dead_browser(self.current_id)
 
     async def mitm_shutdown(self) -> None:
@@ -867,9 +864,9 @@ class DrivenBrowser:
 
         if context is not None:
             try:
-                await asyncio.wait_for(context.close(), timeout=5.0)
+                await asyncio.wait_for(context.quit(), timeout=5.0)
             except Exception as e:
-                logger.debug("Dead context close ignored: %s", e)
+                logger.debug("Dead context quit ignored: %s", e)
 
         try:
             await self.clear_downloads()
@@ -904,14 +901,13 @@ class DrivenBrowser:
             except Exception as e:
                 logger.warning("Unable to clear downloads.", exc_info=e)
 
+            context = self.context
             try:
-                context_id = self.context.context_id
-                await self.context.execute_cdp_cmd("Target.disposeBrowserContext", {"browserContextId": context_id})
-                # await context.quit() # ? Raises CDP exception Not Allowed
+                await asyncio.wait_for(context.quit(), timeout=15.0)
             except Exception as e:
                 logger.warning("Quit context returned an error: %s", str(e))
 
-            logger.debug("Stopped: %s", str(self.context))
+            logger.debug("Stopped: %s", str(context))
             self.context = None
             self.sessiontabs.clear()
 

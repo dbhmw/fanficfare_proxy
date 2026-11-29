@@ -11,6 +11,9 @@ from websockets.exceptions import ConnectionClosed
 from typing import Any
 from cdp_socket.socket import SingleCDPSocket
 from cdp_socket.exceptions import SocketExcitedError,CDPError
+from cdp_socket.scripts.abstract import CDPEventIter
+import selenium_driverless.types.target as _sd_target
+import selenium_driverless.utils.utils as _sd_utils
 from selenium_driverless.types.target import Target, TargetInfo
 from selenium_driverless.types.context import Context
 from selenium_driverless.scripts import geometry as _sd_geometry
@@ -47,6 +50,24 @@ def _fail_pending(sock: SingleCDPSocket, exc: BaseException) -> None:
         responses.pop(_id, None)
 
 
+def _fail_event_waiters(sock: SingleCDPSocket, exc: BaseException) -> None:
+    """Wake every pending event iterator once the CDP websocket is gone.
+
+    ``_iter_callbacks`` stores bound ``Future.set_result`` methods, not the
+    futures themselves.  The bound method's ``__self__`` is the waiter future.
+    """
+    callbacks = getattr(sock, "_iter_callbacks", None)
+    if not callbacks:
+        return
+    for waiters in list(callbacks.values()):
+        for _id, setter in list(waiters.items()):
+            fut = getattr(setter, "__self__", None)
+            if isinstance(fut, asyncio.Future) and not fut.done():
+                fut.set_exception(exc)
+                fut.add_done_callback(_consume_future_exception)
+            waiters.pop(_id, None)
+
+
 async def _shutdown_socket(
     sock: SingleCDPSocket,
     exc: BaseException,
@@ -71,21 +92,48 @@ async def _shutdown_socket(
             pass
 
     ws = getattr(sock, "_ws", None)
-    try:
-        if ws is not None and getattr(ws, "state", None) == websockets.protocol.State.OPEN:
+    state = getattr(ws, "state", None) if ws is not None else None
+    if ws is not None and state in (
+        websockets.protocol.State.OPEN,
+        websockets.protocol.State.CLOSING,
+    ):
+        try:
             await asyncio.wait_for(ws.close(code=code, reason=reason), timeout=2.0)
-    except Exception:
-        # The socket is already unusable; there is nothing useful to do
-        # with a close failure here.
-        pass
+        except Exception:
+            # The socket is already unusable; there is nothing useful to do
+            # with a close failure here.
+            pass
 
-    sock._exc = exc
+        wait_closed = getattr(ws, "wait_closed", None)
+        if wait_closed is not None:
+            try:
+                await asyncio.wait_for(wait_closed(), timeout=2.0)
+            except Exception:
+                pass
+
+    # Keep the original exception for the current waiters, but do not store
+    # its traceback on the socket.  A stored traceback keeps the frames that
+    # created it alive (including DrivenBrowser and Target).
+    marker = SocketExcitedError(
+        f"CDP socket is dead: {type(exc).__name__}: {exc}"
+    )
     _fail_pending(sock, exc)
+    _fail_event_waiters(sock, exc)
+    sock._exc = marker
+
+    # The socket and its target are dead.  Drop the callbacks and responses
+    # so neither the target nor any waiter is retained by the socket.
+    sock._events.clear()
+    sock._iter_callbacks.clear()
+    sock._responses.clear()
 
 
 # 1. Patch exec to aggressively clean up futures
 _orig_exec = SingleCDPSocket.exec
 async def _patched_exec(self, method, params=None, timeout=2):
+    if self._exc is not None:
+        raise SocketExcitedError(f"CDP socket is dead: {self._exc}") from None
+
     # send() is outside the original try block, so a dead websocket could
     # escape without cancelling the receive task or waking other waiters.
     try:
@@ -139,6 +187,123 @@ async def _patched_close(self, code=1000, reason=''):
         reason=reason,
     )
 SingleCDPSocket.close = _patched_close
+
+
+# 3. Patch event iterator cancellation.
+#
+# CDPEventIter.__anext__ registers a future setter in _iter_callbacks and
+# never removes it if the waiter is cancelled.  wait_for_cdp(),
+# wait_download() and content_document() all hit this path when their caller
+# times out or is cancelled.
+async def _patched_event_anext(self: CDPEventIter) -> Any:
+    self._new_fut()
+    try:
+        return await self._fut
+    except asyncio.CancelledError:
+        self._socket._iter_callbacks.get(self._method, {}).pop(self._id, None)
+        raise
+CDPEventIter.__anext__ = _patched_event_anext
+
+
+# 4. Patch safe_wrap_fut so cancelling the wrapper cancels the real task.
+#
+# Target.get() races wait_for_cdp() against wait_download() and cancels the
+# losing wrapper future.  The original helper task kept awaiting the losing
+# coroutine forever, and the global background_tasks set kept the task (and
+# its Target) alive.
+def _patched_safe_wrap_fut(fn: typing.Awaitable[Any]) -> asyncio.Future[Any]:
+    loop = asyncio.get_running_loop()
+    fut: asyncio.Future[Any] = loop.create_future()
+
+    async def helper() -> None:
+        try:
+            result = await fn
+        except asyncio.CancelledError:
+            if not fut.done():
+                fut.cancel()
+            raise
+        except Exception as e:
+            if not fut.done():
+                fut.set_exception(e)
+        else:
+            if not fut.done():
+                fut.set_result(result)
+
+    task: asyncio.Task[None] = loop.create_task(helper())
+    _sd_utils.background_tasks.add(task)
+    task.add_done_callback(_sd_utils.background_tasks.discard)
+
+    def _cancel_helper(done: asyncio.Future[Any]) -> None:
+        if done.cancelled() and not task.done():
+            task.cancel()
+
+    fut.add_done_callback(_cancel_helper)
+    return fut
+
+_sd_target.safe_wrap_fut = _patched_safe_wrap_fut
+_sd_utils.safe_wrap_fut = _patched_safe_wrap_fut
+
+
+# 5. Patch Context.quit for local incognito contexts.
+#
+# Target.disposeBrowserContext is browser-session-only.  The original quit()
+# checks _is_remote (False for local Chrome) and then closes targets one by
+# one, which can abort on browser_ui targets before _closed_callbacks run.
+_orig_context_quit = Context.quit
+async def _patched_context_quit(
+    self: Context,
+    timeout: float = 30,
+    start_monotonic: typing.Optional[float] = None,
+) -> None:
+    if self.context_id and getattr(self, "_is_incognito", False):
+        try:
+            # Chrome 152 can crash when a context with a live page is
+            # disposed after the extension-incognito setup.  Close the
+            # context's pages first, then dispose the empty context.
+            infos = (await self.base_target.execute_cdp_cmd(
+                "Target.getTargets"
+            ))["targetInfos"]
+            for info in infos:
+                if (info.get("browserContextId") == self.context_id
+                        and info.get("type") == "page"):
+                    try:
+                        await self.base_target.execute_cdp_cmd(
+                            "Target.closeTarget",
+                            {"targetId": info["targetId"]},
+                            timeout=timeout,
+                        )
+                    except Exception:
+                        pass
+            await asyncio.sleep(0.2)
+            await self.base_target.execute_cdp_cmd(
+                "Target.disposeBrowserContext",
+                {"browserContextId": self.context_id},
+                timeout=timeout,
+            )
+        except (ConnectionClosed, SocketExcitedError, EOFError, CDPError):
+            pass
+        except Exception as e:
+            EXC_HANDLER(e)
+        finally:
+            # Registry cleanup first.  The library's remove_context callback
+            # deletes this context from Chrome._contexts, so doing it before
+            # the socket awaits makes it survive cancellation.
+            for callback in list(self._closed_callbacks):
+                try:
+                    res = callback()
+                    if inspect.isawaitable(res):
+                        await res
+                except Exception as e:
+                    EXC_HANDLER(e)
+            self._closed_callbacks.clear()
+            self._targets.clear()
+        return
+
+    return await _orig_context_quit(
+        self, timeout=timeout, start_monotonic=start_monotonic
+    )
+
+Context.quit = _patched_context_quit
 
 
 # numpy>=2.5 removed 2-D vectors from np.cross, which
