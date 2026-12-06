@@ -483,6 +483,8 @@ class Http1Handler:
         out_status = headers.status
         forward_pairs = headers.items()  # regular headers only
 
+        self._proxy._note_redirect(url, out_status, headers, capture)
+
         if out_status is None or out_status == status_code:
             dest.writer.write(status_line)  # byte-for-byte original
         else:

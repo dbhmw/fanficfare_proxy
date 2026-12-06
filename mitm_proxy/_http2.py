@@ -2519,6 +2519,9 @@ class Http2Handler:
                         capture.status_code = hdrs.status
                     capture.headers.extend(hdrs.items())
                 hdrs = self._proxy.policy.transform_response_headers(stream.url, hdrs)
+                self._proxy._note_redirect(
+                    stream.url, hdrs.status, hdrs, capture,
+                )
                 client_h2.send_headers(
                     stream.client_stream_id,
                     hdrs.to_pairs(),

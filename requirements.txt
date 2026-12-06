@@ -2,6 +2,7 @@ selenium-driverless @ https://github.com/kaliiiiiiiiii/Selenium-Driverless/archi
 xvfbwrapper
 cryptography
 h2
+ada-url==4.1.1
 uvloop
 brotli
 zstandard

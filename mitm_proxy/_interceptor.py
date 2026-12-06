@@ -36,7 +36,7 @@ import zlib
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, AsyncIterator, ClassVar, Optional
 
-from ._common import logger
+from ._common import canonical_http_url, logger
 
 if TYPE_CHECKING:
     from ._policy import ResponseHeaders
@@ -303,6 +303,10 @@ class _ResponseCapture:
     status_code: int = 0
     headers: list[tuple[bytes, bytes]] = field(default_factory=list)
     body: bytearray = field(default_factory=bytearray)
+    # Interceptors that registered a redirect target for this response.
+    # Their 3xx capture is suppressed so the final response can be delivered
+    # under the original pattern instead.
+    followed_by: set[int] = field(default_factory=set)
 
     def finalise(self) -> InterceptedResponse:
         # Runtime import (not module-level) to break the import cycle
@@ -345,6 +349,25 @@ class _ResponseCapture:
         )
 
 
+_REDIRECT_STATUSES: frozenset[int] = frozenset({301, 302, 303, 307, 308})
+
+
+def _resolve_redirect(source_url: str, location: bytes) -> Optional[str]:
+    """Resolve a ``Location`` value against the response URL.
+
+    Uses the WHATWG parser so the registered target matches the URL the
+    browser will put on the wire (relative reference resolution, default
+    ports, host case, dot segments, IDNA).  Fragments are stripped because
+    the browser never sends them upstream.  Only http(s) targets are
+    returned; other schemes are not capturable.
+    """
+    try:
+        value = location.decode("latin1").strip()
+    except Exception:
+        return None
+    return canonical_http_url(value, base=source_url)
+
+
 class RequestInterceptor:
     """Captures HTTP responses flowing through the proxy for registered URLs.
 
@@ -375,17 +398,30 @@ class RequestInterceptor:
 
     URL matching
     ~~~~~~~~~~~~
-    Exact string match by default.  Patterns containing ``*`` use
-    :func:`fnmatch.fnmatch`-style globbing, e.g.
-    ``"https://api.example.com/v1/*"`` matches any sub-path.  ``?`` is
-    *not* treated as a wildcard here (unlike plain ``fnmatch``) because
-    it occurs literally in query strings; only ``*`` switches a pattern
+    Exact URLs are compared after WHATWG canonicalization (host case,
+    default ports, an empty path, dot segments, IDNA), matching how the
+    browser serializes them on the wire.  The original spelling is kept as
+    the delivery identity, so ``get()`` still waits on the pattern the
+    caller registered.
+
+    Patterns containing ``*`` use :func:`fnmatch.fnmatch`-style globbing,
+    e.g. ``"https://api.example.com/v1/*"`` matches any sub-path.  Globs
+    are matched against both the raw and canonical spelling.  ``?`` is
+    *not* treated as a wildcard here (unlike plain ``fnmatch``) because it
+    occurs literally in query strings; only ``*`` switches a pattern
     into glob mode.
+
+    With ``follow_redirects=True``, a 3xx ``Location`` is resolved against
+    the response URL and registered automatically.  Intermediate redirect
+    responses are withheld; the final response is delivered under the
+    original registered pattern.  Redirect targets are only registered
+    when the proxy is about to forward the 3xx to the browser, so the
+    browser and interceptor always agree on whether a redirect will run.
     """
 
     __slots__ = (
         "_patterns",
-        "_exact_urls",
+        "_exact_map",
         "_glob_patterns",
         "_futures",
         "_queue",
@@ -394,10 +430,28 @@ class RequestInterceptor:
         "_caller_loop",
         "_entered",
         "_closed",
+        "_follow_redirects",
+        "_max_redirects",
+        "_redirects",
+        "_redirect_hops",
     )
 
-    def __init__(self, patterns: list[str], proxy: SessionProxy) -> None:
+    def __init__(
+        self,
+        patterns: list[str],
+        proxy: SessionProxy,
+        *,
+        follow_redirects: bool = False,
+        max_redirects: int = 10,
+    ) -> None:
         self._patterns = list(patterns)
+        self._follow_redirects = follow_redirects
+        self._max_redirects = max(0, max_redirects)
+        # Target URL -> original registered pattern.  The target keeps the
+        # pattern's future/queue identity, so redirects are transparent to
+        # consumers waiting on the original URL.
+        self._redirects: dict[str, str] = {}
+        self._redirect_hops: dict[str, int] = {}
         # weakref.ref: while we're registered the proxy holds a strong
         # reference to us via ``proxy._interceptors``, so the proxy
         # outlives us during the ``async with`` block.  After unregister,
@@ -410,14 +464,18 @@ class RequestInterceptor:
         self._entered = False
         self._caller_loop: Optional[asyncio.AbstractEventLoop] = None
 
-        # Split into exact and glob patterns for fast matching
-        self._exact_urls: set[str] = set()
+        # Split into exact and glob patterns for fast matching.  Exact
+        # patterns are keyed by their WHATWG serialization, but the
+        # original spelling is retained as the delivery/future identity,
+        # so callers can keep waiting on the URL they registered.
+        self._exact_map: dict[str, str] = {}
         self._glob_patterns: list[str] = []
         for p in patterns:
             if "*" in p:# or "?" in p:
                 self._glob_patterns.append(p)
             else:
-                self._exact_urls.add(p)
+                key = canonical_http_url(p)
+                self._exact_map[key if key is not None else p] = p
 
         self._futures: dict[str, asyncio.Future[InterceptedResponse]] = {}
         # Bounded queue for the async-iter consumption pattern.  If the
@@ -437,12 +495,72 @@ class RequestInterceptor:
 
     def matches(self, url: str) -> Optional[str]:
         """Return the pattern that matched *url*, or ``None``."""
-        if url in self._exact_urls:
-            return url
+        key = canonical_http_url(url) or url
+        redirected_from = self._redirects.get(key)
+        if redirected_from is not None:
+            return redirected_from
+        exact = self._exact_map.get(key)
+        if exact is not None:
+            return exact
+        # Preserve the old behaviour for non-http(s) exact patterns and
+        # for parse failures: compare the raw spelling as well.
+        if url in self._exact_map:
+            return self._exact_map[url]
+        candidates = (url,) if key == url else (url, key)
         for pat in self._glob_patterns:
-            if fnmatch.fnmatch(url, pat):
+            if any(fnmatch.fnmatch(candidate, pat) for candidate in candidates):
                 return pat
         return None
+
+    def note_redirect(
+        self,
+        source_url: str,
+        location: bytes,
+        capture: _ResponseCapture,
+    ) -> None:
+        """Register the resolved target of a redirect about to be forwarded.
+
+        Called by the proxy before the 3xx response reaches the browser, so
+        the target is known before the browser can request it.  Same-URL
+        redirects are allowed because the next request may carry a new
+        cookie; the hop budget bounds both them and true loops.  When the
+        budget is exhausted the 3xx is delivered normally.
+        """
+        if not self._follow_redirects:
+            return
+        pattern = self.matches(source_url)
+        if pattern is None:
+            return
+        target = _resolve_redirect(source_url, location)
+        if target is None:
+            return
+        # Allow same-URL redirects: a waiting room or challenge often
+        # returns the same URL with a new cookie, and the next request
+        # then succeeds.  The hop budget, not target identity, decides
+        # when a chain is a loop.  Keys are WHATWG-canonical so a source
+        # spelling difference still advances the same chain.
+        source_key = canonical_http_url(source_url) or source_url
+        hops = self._redirect_hops.get(source_key, 0) + 1
+        if hops > self._max_redirects:
+            return
+        # An http:// target may be upgraded to https:// by HSTS (or by the
+        # browser's mixed-content handling) before the request hits the
+        # wire.  Register the https twin too, otherwise the final capture
+        # never matches and the already-suppressed 3xx leaves the caller
+        # waiting until its timeout.
+        targets = {target}
+        if target.startswith("http://"):
+            twin = canonical_http_url(
+                "https://" + target[len("http://"):]
+            )
+            if twin is not None:
+                targets.add(twin)
+        for candidate in targets:
+            self._redirects[candidate] = pattern
+            self._redirect_hops[candidate] = hops
+        # Suppress this 3xx for this interceptor; only the final response
+        # will resolve the original pattern's future.
+        capture.followed_by.add(id(self))
 
     # -- delivery (called from proxy thread) -------------------------------
 

@@ -1,9 +1,9 @@
 from __future__ import annotations
 import patch_func
 
-from typing import Optional, Literal, Any, TypedDict, TextIO, cast, Callable, NotRequired, AsyncIterator
+from typing import Optional, Literal, Any, TypedDict, TextIO, cast, Callable, NotRequired, NamedTuple
 import asyncio, zlib, argparse, configparser, sys, signal, logging
-import ssl, base64, hashlib, json, re
+import ssl, base64, hashlib, json, re, html
 from contextlib import asynccontextmanager
 import weakref
 from xvfbwrapper import Xvfb
@@ -20,6 +20,7 @@ from websockets.exceptions import ConnectionClosed
 from mitm_proxy import (
     ProxyError,
     ColoredFormatter,
+    canonical_http_url,
     set_sidecar_log_level,
     set_proxy_log_level)
 
@@ -57,6 +58,7 @@ class ServerResponse(TypedDict):
     cookies: str
     source: str
     errors: str
+    final_url: NotRequired[str]
 
 class ServerRequest(TypedDict):
     method: Literal["GET", "POST"]
@@ -137,8 +139,15 @@ class MessageFormatingError(Exception):
     def __init__(self, message: str) -> None:
         super().__init__(message)
 
+class FetchResult(NamedTuple):
+    status_code: int
+    content_type: str
+    source: bytes
+    error: str
+    final_url: str
+
 class ImageError(Exception):
-    def __init__(self, message: str, res: tuple[int, str, bytes, str]) -> None:
+    def __init__(self, message: str, res: FetchResult) -> None:
         super().__init__(str(message))
         self.response = res
 
@@ -629,16 +638,24 @@ class ProxyServer:
         code = str(response["code"]).encode("utf-8")
         source = response["source"].encode("utf-8")
         content_type = response["content_type"].encode("utf-8")
+        final_url = response.get("final_url", "").encode("utf-8")
+        if len(final_url) > 9999:
+            logger.warning("final_url too long (%d); reporting none", len(final_url))
+            final_url = b""
         logger.debug(cookies)
 
+        # Header is 23 bytes: code(2), content-type(2), source(9),
+        # cookies(6), final-url(4).  This is a protocol change; the
+        # FanFicFare client's decode() must be updated in lockstep.
         header = (
             str(len(code)).zfill(2)
             + str(len(content_type)).zfill(2)
             + str(len(source)).zfill(9)
-            + str(len(cookies)).zfill(6) #19
+            + str(len(cookies)).zfill(6)
+            + str(len(final_url)).zfill(4)
         ).encode("utf-8")
 
-        packet = header + code + content_type + source + cookies
+        packet = header + code + content_type + source + cookies + final_url
         # expected_hmac = hmac.new(self.init.secret, packet, hashlib.sha256).digest()
         checksum = hashlib.sha256(packet).digest()
         b64_checksum = base64.b64encode(checksum)
@@ -937,7 +954,7 @@ class DriverlessHandle:
                 task.cancel()
             await asyncio.gather(task, return_exceptions=True)
 
-    async def driverless_post(self, path: str, headers: dict[str, str], params: str, tab: Target) -> tuple[int, str, bytes, str]:
+    async def driverless_post(self, path: str, headers: dict[str, str], params: str, tab: Target) -> FetchResult:
         # Tested only on inkbunny & AO3
         logger.debug("POST URL: %s", path)
         #urllib_wantedurl: urllib.parse.SplitResult = urllib.parse.urlsplit(path)
@@ -1003,30 +1020,30 @@ class DriverlessHandle:
         if status_code < 200 or status_code >= 300:
             logger.debug('PostExcp')
 
+        final_url = response.get("responseURL") or path
         logger.info("POST returned: '%s'", str(status_code))
         logger.info("POST returned: '%s'", response["responseURL"])
         logger.info("POST type: '%s'", content_type)
 
-        return status_code, content_type, source, "None"
+        return FetchResult(status_code, content_type, source, "None", final_url)
 
     def condition_url(self, url: str, old: str) -> list[str]:
-        split_url = urllib.parse.urlparse(url)
-        split_old = urllib.parse.urlsplit(old)
-        netloc = split_url.netloc or split_old.netloc
-        path = split_url.path
-        params = split_url.params
-        query = split_url.query
-        fragment = split_url.fragment
+        key = canonical_http_url(url, base=old)
+        if key is None:
+            return [url, url]
 
-        https_url = urllib.parse.urlunparse(("https", netloc, path, params, query, fragment))
-        http_url = urllib.parse.urlunparse(("http", netloc, path, params, query, fragment))
-        https_url_part = urllib.parse.urlunparse(("https", netloc, path, params, query, ""))
-        http_url_part = urllib.parse.urlunparse(("http", netloc, path, params, query, ""))
+        if key.startswith("https://"):
+            https_url = key
+            http_url = canonical_http_url("http://" + key[len("https://"):]) or key
+        else:
+            http_url = key
+            https_url = canonical_http_url("https://" + key[len("http://"):]) or key
 
-        logger.debug([https_url, http_url, https_url_part, http_url_part])
-        return [https_url, http_url, https_url_part, http_url_part]
+        logger.debug([https_url, http_url])
+        return [https_url, http_url]
 
     async def correct_image_content(self, url: str, status_code: int, content_type: str, source: bytes) -> tuple[Optional[str], str]:
+        # We are faking the img tag now. Is this function still usefull?
         def check(pattern: bytes) -> Optional[str]:
             link = re.search(pattern, source, flags=re.DOTALL)
             if link:
@@ -1069,7 +1086,7 @@ class DriverlessHandle:
 
         if not self.img_workaround:
             if not content_type.lower().startswith('image') and not status_code == 404:
-                raise ImageError(content_type, (status_code, content_type, source, "Not an image"))
+                raise ImageError(content_type, FetchResult(status_code, content_type, source, "Not an image", url))
             # This is for https://static.wikia.nocookie.net/walkthrough/images/3/3c/Link_On_Mario_Bros_stage.png/revision/latest?cb=20100316231141
             # As including the referer causes the website to return 404
             if urllib.parse.urlsplit(url).netloc == "static.wikia.nocookie.net" and status_code == 404:
@@ -1077,53 +1094,61 @@ class DriverlessHandle:
 
         return new_url, content_type
 
-    async def driverless_get(self, tab: Target, url: str, image: Literal["True", "False"], headers: dict[str, str]) -> tuple[int, str, bytes, str]:
+    async def driverless_get(self, tab: Target, url: str, image: Literal["True", "False"], headers: dict[str, str]) -> FetchResult:
         referer: Optional[str] = headers.get('Referer')
         old = url
+        final_url = url
         content_type = "None"
         status_code = -10
         source: bytes = b"Failed"
-        # For the infinite redirection https://archiveofourown.org/works/38595468
-        redirects = 0
         error: str = "None"
         response_headers = None
+        stub_name: Optional[str] = None
         req: Optional[asyncio.Future[dict[str,str]]] = None
+        referer_links: list[str] = []
+        download_started_task: Optional[asyncio.Task[Optional[DownloadWillBeginParams]]] = None
+        load_task: Optional[asyncio.Task[bool]] = None
 
         while True:
-            download_started = asyncio.Event()
-            download_started_task: asyncio.Task[Optional[DownloadWillBeginParams]] = asyncio.create_task(self.drivenbrowser.listen_for_download(tab, download_started))
-
-            links = self.condition_url(url, old)
+            links = self.condition_url(final_url, old)
+            download_started_task = None
+            load_task = None
 
             self.drivenbrowser.mitm_instance.set_response_header_rule(set(links),[])
             if image == "True":
-                self.drivenbrowser.mitm_instance.set_request_header_rule(set(links),
-                    [('Sec-Fetch-Dest', 'image'), ('Sec-Fetch-Mode', 'no-cors'), ('Sec-Fetch-Site', 'cross-site'),
-                    ('Accept', 'image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8'), ('Priority', 'u=2, i')])
+                if not referer:
+                    referer = "https://example.com/"
+                referer_links = self.condition_url(referer, referer)
+                stub_name = f"refstub-{id(tab)}"
+                body = (f'<!doctype html><meta charset="utf-8"><img src="{html.escape(links[0], quote=True)}">').encode("utf-8")
+                self.drivenbrowser.mitm_instance.set_stub_rule(set(referer_links), body, name=stub_name)
             else:
                 self.drivenbrowser.mitm_instance.set_request_header_rule(set(links), [('Sec-Fetch-User', '?1')])
 
             try:
+                download_started = asyncio.Event()
+                download_started_task = asyncio.create_task(self.drivenbrowser.listen_for_download(tab, download_started))
                 logger.info("URL: %s | Referer: %s", links[0], str(referer))
                 load_task = await self.page_loaded(tab, timeout=120)
 
-                async with self.drivenbrowser.mitm_instance.intercept(links) as cap:
-                    req = asyncio.ensure_future(tab.get(links[0], referrer=referer, wait_load=False, timeout=self.timeout))
-                    # await asyncio.sleep(30)
+                async with self.drivenbrowser.mitm_instance.intercept(links, follow_redirects=True, max_redirects=15) as cap:
+                    if image == "True":
+                        req = asyncio.ensure_future(tab.get(referer_links[0] if referer_links else links[0], wait_load=False, timeout=self.timeout))
+                    else:
+                        req = asyncio.ensure_future(tab.get(links[0], referrer=referer or "", wait_load=False, timeout=self.timeout))
+
                     async for resp in cap:
                         status_code = resp.status_code
                         source = resp.body
                         content_type = resp.content_type.split(";", 1)[0]
                         response_headers = resp.headers
+                        final_url = resp.url
                         if resp.error is not None:
                             logger.warning("Proxy error 502 [%s]: %s", resp.error.code, resp.error.message)
                             error = resp.error.code
-                        if redirects > 7:
-                            status_code = 500
-                            error = "Too Many Redirects"
                         break
 
-                if download_started.is_set():
+                if download_started.is_set() and download_started_task is not None:
                     logger.debug("Download will begin")
                     params = await download_started_task
                     if not params:
@@ -1135,7 +1160,7 @@ class DriverlessHandle:
                             with open(file, "rb") as file_source:
                                 source = file_source.read()
                             os.remove(file)
-                            return 200, "image/file", source, "File"
+                            return FetchResult(200, "image/file", source, "File", final_url)
 
                 if not (400 <= status_code < 500):
                     try:
@@ -1143,7 +1168,7 @@ class DriverlessHandle:
                         logger.debug("Page stopped")
                     except Exception as e:
                         logger.debug("Stop error %s", str(e))
-                else:
+                elif load_task is not None:
                     await load_task
 
             except CDPError as e:
@@ -1154,11 +1179,12 @@ class DriverlessHandle:
                 logger.warning(e)
                 raise e from None
             finally:
-                try:
-                    download_started_task.cancel()
-                    await download_started_task
-                except asyncio.CancelledError:
-                    pass
+                if download_started_task is not None:
+                    try:
+                        download_started_task.cancel()
+                        await download_started_task
+                    except asyncio.CancelledError:
+                        pass
                 if req is not None:
                     try:
                         req.cancel()
@@ -1168,25 +1194,18 @@ class DriverlessHandle:
                     except Exception as e:
                         logger.debug(e)
                     req = None
-                if image == "True":
-                    self.drivenbrowser.mitm_instance.remove_request_header_rule()
-                if not load_task.done():
-                    load_task.cancel()
-                await asyncio.gather(load_task, return_exceptions=True)
+                if stub_name:
+                    self.drivenbrowser.mitm_instance.remove_stub_rule(name=stub_name)
+                if load_task is not None:
+                    if not load_task.done():
+                        load_task.cancel()
+                    await asyncio.gather(load_task, return_exceptions=True)
 
             if error != "None":
-                return status_code, content_type, source, error
+                return FetchResult(status_code, content_type, source, error, final_url)
 
-            logger.info("Page returned: '%s'", str(status_code))
-            if status_code in [299, 301, 302, 303, 307, 308] and response_headers:
-                old = links[0]
-                for header in response_headers:
-                    if header[0].decode().lower() == 'location':
-                        url = header[1].decode()
-                        redirects += 1
-                        logger.debug("Redirect [%s]", url)
-                        break
-                continue
+            if status_code in (301, 302, 303, 307, 308):
+                return FetchResult(500, "text/plain", b"Too Many Redirects", "Too Many Redirects", final_url)
 
             if image == "True" and not content_type:
                 # 'https://fbi.cults3d.com/uploaders/15065999/illustration-file/394535b8-90c7-463c-a14a-d963a7b052dc/Brigthcrest.jpg'
@@ -1196,24 +1215,25 @@ class DriverlessHandle:
             if status_code == -10 or not content_type or not response_headers:
                 logger.debug(response_headers)
                 if not self.img_workaround:
-                    raise ImageError("Did not get headers", (-1, "None", b"None", "Did not get headers"))
+                    raise ImageError("Did not get headers", FetchResult(-1, "None", b"None", "Did not get headers", final_url))
                 status_code = -1
-                return status_code, "None", b"None", f"Could not get a full response ({headers})"
+                return FetchResult(status_code, "None", b"None", f"Could not get a full response ({headers})", final_url)
 
             if image == "True":
-                new_url, content_type = await self.correct_image_content(url, status_code, content_type, source)
+                new_url, content_type = await self.correct_image_content(final_url, status_code, content_type, source)
                 if new_url:
-                    url = new_url
+                    old = final_url
+                    final_url = new_url
                     continue
 
             break
 
         logger.info("Page returned: '%s'", content_type)
 
-        return status_code, content_type, source, error
+        return FetchResult(status_code, content_type, source, error, final_url)
 
     async def fetch(self, request: ServerRequest) -> ServerResponse:
-        result: tuple[int, str, bytes, str] = (-1, "None", b"None", "Failed to get a page.")
+        result = FetchResult(-1, "None", b"None", "Failed to get a page.", request["url"])
 
         tab, drivenbrowser_id = await self.drivenbrowser.get_tab(self.requestid)
 
@@ -1237,9 +1257,9 @@ class DriverlessHandle:
                                                     timeout=self.timeout*1.2)
                 else:
                     logger.error("Not supported HTTP method: %s", request["method"])
-                    return {"code": -1, "content_type": "None", "source": "RmFpbGVk", "cookies": "None", "errors": "Not supported HTTP method"}
+                    return {"code": -1, "content_type": "None", "source": "RmFpbGVk", "cookies": "None", "errors": "Not supported HTTP method", "final_url": request["url"]}
             except TimeoutError:
-                logger.warning("TimeoutError at content: %s", result[3])
+                logger.warning("TimeoutError at content: %s", result.error)
                 await self.drivenbrowser.destroy_tab(self.requestid)
                 tab, drivenbrowser_id = await self.drivenbrowser.get_tab(self.requestid)
                 continue
@@ -1247,7 +1267,7 @@ class DriverlessHandle:
                 logger.debug("Image Error: %s", str(e))
                 self.img_workaround = True
                 result = e.response
-                await self.is_captcha(tab, result[0])
+                await self.is_captcha(tab, result.status_code)
                 continue
             except RefererError:
                 logger.debug("Removing ref")
@@ -1267,32 +1287,32 @@ class DriverlessHandle:
                 tab, drivenbrowser_id = await self.drivenbrowser.get_tab(self.requestid)
                 continue
 
-            if result[3] == ProxyError.NAME_NOT_RESOLVED:
+            if result.error == ProxyError.NAME_NOT_RESOLVED:
                 break
-            elif result[3] == ProxyError.TTL_EXPIRED:
+            elif result.error == ProxyError.TTL_EXPIRED:
                 logger.warning(await self.drivenbrowser.get_current_socks_proxy())
                 continue
 
-            if result[0] != 404 and 400 < result[0] < 500:
+            if result.status_code != 404 and 400 < result.status_code < 500:
                 page_title = await tab.title
                 if 'used Cloudflare to restrict hotlinking' in page_title:
                     logger.debug(page_title)
                     request['headers']['Referer'] = request['url']
                     continue
 
-                if not await self.is_captcha(tab, result[0]) and attempt > 0:
+                if not await self.is_captcha(tab, result.status_code) and attempt > 0:
                     break
                 continue
             break
         else:
             logger.warning("Failed to get the content. Sending as is!")
 
-        if result[0] not in [200, 404]:
-            if request["image"] == "True" and not result[1].lower().startswith('image'):
+        if result.status_code not in [200, 404]:
+            if request["image"] == "True" and not result.content_type.lower().startswith('image'):
                 logger.warning("Failed to get an image!")
-                self.stats.add_failed(request["url"], f"Failed to fetch the image {result[0]}")
+                self.stats.add_failed(request["url"], f"Failed to fetch the image {result.status_code}")
             else:
-                self.stats.add_failed(request["url"], f"{str(result[0])}: {result[3]}")
+                self.stats.add_failed(request["url"], f"{result.status_code}: {result.error}")
 
         out_cookies: str = "None"
         raw_cookies: list[ResponseCookie] = await self.drivenbrowser.get_cookies(tab)
@@ -1300,7 +1320,7 @@ class DriverlessHandle:
             out_cookies = json.dumps(raw_cookies)
         # logger.debug(out_cookies)
 
-        return {"code": result[0], "content_type": result[1], "cookies": out_cookies, "source": base64.b64encode(result[2]).decode(), "errors": result[3]}
+        return {"code": result.status_code, "content_type": result.content_type, "cookies": out_cookies, "source": base64.b64encode(result.source).decode(), "errors": result.error, "final_url": result.final_url or request["url"]}
 
 class CffiHandle:
     def __init__(self, cffi: weakref.ProxyType[CffiFetcher], stats: Stats, timeout: float) -> None:
@@ -1309,8 +1329,6 @@ class CffiHandle:
         self.stats: Stats = stats
 
     async def get(self, request: ServerRequest, session: AsyncSession) -> ServerResponse:
-        logger.info(f"Cffi GET {request["url"]}")
-
         proxy: Optional[ProxySpec] = None
         if socks_address := self.cffi_fetcher.get_current_socks_proxy():
             proxy = {"all": "socks5h://"+socks_address}
@@ -1318,6 +1336,8 @@ class CffiHandle:
         headers = {"user-agent": self.cffi_fetcher.chromes_user_agent} # "sec-ch-ua": None, "sec-ch-ua-mobile": None, "sec-ch-ua-platform": None, 
         if ref := request["headers"].get('Referer'):
             headers['Referer'] = ref
+
+        logger.info(f"Cffi GET {request["url"]} - {ref} [{request["image"]}]")
 
         try:
             response = await session.get(request["url"],
@@ -1327,15 +1347,16 @@ class CffiHandle:
         except Exception as e:
             logger.debug(str(e))
             if "(56) Connection closed abruptly" in str(e):
-                return {"code": 0, "content_type": "None/None", "cookies": "None", "source": base64.b64encode(b"Err").decode(), "errors": "ConnClosed"}
+                return {"code": 0, "content_type": "None/None", "cookies": "None", "source": base64.b64encode(b"Err").decode(), "errors": "ConnClosed", "final_url": request["url"]}
             raise e
 
+        final_url = str(getattr(response, "url", request["url"]))
         out_cookies = json.dumps(self.cffi_fetcher.cookiejar_to_dict(session.cookies.jar))
 
         if response.headers.get("cf-mitigated", "").lower() == "challenge":
-            return {"code": response.status_code, "content_type": response.headers.get("content-type"), "cookies": out_cookies, "source": base64.b64encode(response.content).decode(), "errors": "Cloudflare"}
+            return {"code": response.status_code, "content_type": response.headers.get("content-type"), "cookies": out_cookies, "source": base64.b64encode(response.content).decode(), "errors": "Cloudflare", "final_url": final_url}
 
-        return {"code": response.status_code, "content_type": response.headers.get("content-type"), "cookies": out_cookies, "source": base64.b64encode(response.content).decode(), "errors": ""}
+        return {"code": response.status_code, "content_type": response.headers.get("content-type"), "cookies": out_cookies, "source": base64.b64encode(response.content).decode(), "errors": "", "final_url": final_url}
 
     async def post(self, request: ServerRequest, session: AsyncSession) -> ServerResponse:
         params: dict[str, str] = json.loads(request["parameters"])
@@ -1345,12 +1366,13 @@ class CffiHandle:
 
         response = await session.post(request["url"], headers=headers, impersonate="chrome152", data=params)
 
+        final_url = str(getattr(response, "url", request["url"]))
         out_cookies = json.dumps(self.cffi_fetcher.cookiejar_to_dict(session.cookies.jar))
         logger.debug(response.headers)
         if response.headers.get("cf-mitigated", "").lower() == "challenge" or response.status_code == 403:
-            return {"code": response.status_code, "content_type": response.headers.get("content-type"), "cookies": out_cookies, "source": base64.b64encode(response.content).decode(), "errors": "Cloudflare"}
+            return {"code": response.status_code, "content_type": response.headers.get("content-type"), "cookies": out_cookies, "source": base64.b64encode(response.content).decode(), "errors": "Cloudflare", "final_url": final_url}
 
-        return {"code": response.status_code, "content_type": response.headers.get("content-type"), "cookies": out_cookies, "source": base64.b64encode(response.content).decode(), "errors": ""}
+        return {"code": response.status_code, "content_type": response.headers.get("content-type"), "cookies": out_cookies, "source": base64.b64encode(response.content).decode(), "errors": "", "final_url": final_url}
 
     async def fetch(self, request: ServerRequest) -> ServerResponse:
         session = await self.cffi_fetcher.get_browser()
@@ -1376,6 +1398,7 @@ class CffiHandle:
         logger.debug(f"Response type: {response["content_type"]}")
 
         if response["code"] not in [200, 404]:
+            response["errors"] = f"HTTP {response["code"]} code."
             logger.debug(f"Cffi err {response["errors"]}")
 
         if response["code"] == 525:

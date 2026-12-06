@@ -36,6 +36,7 @@ from ._interceptor import (
     InterceptedResponse,
     ProxyError,
     RequestInterceptor,
+    _REDIRECT_STATUSES,
     _ResponseCapture,
 )
 from ._io import (
@@ -250,6 +251,12 @@ class _ProxyHandler:
         else:
             host, port = target_url, 443
 
+        # Authority as the browser would serialize it: default HTTPS port
+        # omitted, non-default port retained.  This is what the handlers
+        # build policy/capture URLs from, so dropping :8443 here made
+        # ``resp.url`` (and URL rules) miss the port the browser used.
+        display_host = host if port == 443 else f"{host}:{port}"
+
         target: Optional[ManagedConnection] = None
         client_tls: Optional[ManagedConnection] = None
         target_tls: Optional[ManagedConnection] = None
@@ -328,10 +335,12 @@ class _ProxyHandler:
 
             # Step 4: Proxy traffic
             if protocol == Protocol.HTTP2:
-                await self.http2.start_session(client_tls, target_tls, host)
+                await self.http2.start_session(
+                    client_tls, target_tls, display_host
+                )
             else:
                 await self.http1.handle(
-                    client_tls, target_tls, host, is_https=True
+                    client_tls, target_tls, display_host, is_https=True
                 )
 
         except asyncio.TimeoutError:
@@ -977,15 +986,31 @@ class SessionProxy:
 
     # -- interception API --------------------------------------------------
 
-    def intercept(self, urls: list[str]) -> RequestInterceptor:
+    def intercept(
+        self,
+        urls: list[str],
+        *,
+        follow_redirects: bool = False,
+        max_redirects: int = 10,
+    ) -> RequestInterceptor:
         """Create a :class:`RequestInterceptor` for the given URL patterns.
 
         Must be used as an ``async with`` context manager::
 
             async with proxy.intercept(["https://..."]) as cap:
                 resp = await cap.get("https://...", timeout=30)
+
+        With ``follow_redirects=True``, 3xx responses are followed
+        transparently and the final response is delivered under the
+        original pattern.  The target is resolved with the WHATWG URL
+        parser and registered before the browser is allowed to follow it.
         """
-        return RequestInterceptor(urls, self)
+        return RequestInterceptor(
+            urls,
+            self,
+            follow_redirects=follow_redirects,
+            max_redirects=max_redirects,
+        )
 
     def _register_interceptor(self, interceptor: RequestInterceptor) -> None:
         with self._interceptor_lock:
@@ -1006,6 +1031,30 @@ class SessionProxy:
                     return _ResponseCapture(url=url)
         return None
 
+    def _note_redirect(
+        self,
+        source_url: str,
+        status: Optional[int],
+        headers: ResponseHeaders,
+        capture: Optional[_ResponseCapture],
+    ) -> None:
+        """Register a redirect target before the browser can request it.
+
+        Called after the response policy has run, so this observes the
+        status and headers the browser will actually see.  If the policy
+        blocked the redirect (for example by changing it to 299), this is
+        a no-op and the original 3xx capture is delivered for manual
+        handling.
+        """
+        if capture is None or status is None or status not in _REDIRECT_STATUSES:
+            return
+        location = headers.get(b"location")
+        if location is None:
+            return
+        with self._interceptor_lock:
+            for ic in self._interceptors:
+                ic.note_redirect(source_url, location, capture)
+
     def _deliver_capture(self, capture: _ResponseCapture) -> None:
         """Deliver a completed (or partial) capture to all matching interceptors.
 
@@ -1015,6 +1064,8 @@ class SessionProxy:
         response = capture.finalise()
         with self._interceptor_lock:
             for ic in self._interceptors:
+                if id(ic) in capture.followed_by:
+                    continue
                 pattern = ic.matches(response.url)
                 if pattern is not None:
                     ic._deliver_threadsafe(pattern, response)
@@ -1035,8 +1086,12 @@ class SessionProxy:
         (``ProxyError.TIMED_OUT`` etc.) without parsing the body.  The
         body still embeds the same message for HTTP-client consumers.
         """
-        scheme = "https" if port == 443 else "http"
-        prefix = f"{scheme}://{host}"
+        # CONNECT is always the TLS tunnel path here, including non-default
+        # ports (e.g. 8443).  Use the same authority serialization as the
+        # handler so an error matches the patterns a real capture would.
+        scheme = "https"
+        display_host = host if port == 443 else f"{host}:{port}"
+        prefix = f"{scheme}://{display_host}"
         # Classify once; every pattern that matches this host gets the
         # same ProxyError instance (frozen dataclass, safe to share).
         proxy_error = ProxyError.from_exception(error)
@@ -1046,20 +1101,14 @@ class SessionProxy:
             for ic in self._interceptors:
                 matched_patterns: list[str] = []
 
-                for pat in ic._exact_urls:
-                    if (
-                        pat == prefix
-                        or pat.startswith(prefix + "/")
-                        or pat.startswith(prefix + ":")
-                    ):
+                # Exact patterns are stored canonically in _exact_map;
+                # deliver under the original spelling the caller used.
+                for key, pat in ic._exact_map.items():
+                    if key == prefix or key.startswith(prefix + "/"):
                         matched_patterns.append(pat)
 
                 for pat in ic._glob_patterns:
-                    if (
-                        pat.startswith(prefix + "/")
-                        or pat.startswith(prefix + ":")
-                        or pat == prefix
-                    ):
+                    if pat == prefix or pat.startswith(prefix + "/"):
                         matched_patterns.append(pat)
 
                 for pat in matched_patterns:

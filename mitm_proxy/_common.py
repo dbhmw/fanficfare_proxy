@@ -1,9 +1,9 @@
-"""Shared types and the configured logger for the proxy package.
+"""Shared types, URL helpers, and the configured logger for the proxy.
 
 Leaf module — depends on nothing else in the package.  Imported by
-every other module to obtain the package logger and the small data
-types (``ProxyConfig``, ``Protocol``) that get threaded through the
-handler stack.
+every other module to obtain the package logger, the small data types
+(``ProxyConfig``, ``Protocol``) that get threaded through the handler
+stack, and the one WHATWG URL canonicalizer used for match keys.
 
 The logger is registered with a custom subclass that adds a ``trace``
 method (level 5, below DEBUG) for high-volume per-frame diagnostics.
@@ -16,7 +16,10 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any
+from functools import lru_cache
+from typing import Any, Optional
+
+from ada_url import URL
 
 
 class CustomLogger(logging.Logger):
@@ -99,3 +102,26 @@ class Protocol(Enum):
 
     HTTP1 = "http/1.1"
     HTTP2 = "h2"
+
+
+@lru_cache(maxsize=8192)
+def canonical_http_url(
+    url: str, base: Optional[str] = None
+) -> Optional[str]:
+    """Return the WHATWG-serialized http(s) form of *url*, or ``None``.
+
+    *base* resolves a relative reference (e.g. a relative ``Location`` or
+    an HTML meta-tag URL) exactly as a browser would.  The fragment is
+    removed because it is never sent upstream.
+
+    The result is a comparison key, not necessarily the URL to show the
+    user: ``resp.url``/``final_url`` stay as observed on the wire.
+    """
+    try:
+        parsed = URL(url, base)
+    except (ValueError, UnicodeError):
+        return None
+    if parsed.protocol not in ("http:", "https:"):
+        return None
+    parsed.hash = ""
+    return parsed.href

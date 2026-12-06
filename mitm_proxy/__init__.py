@@ -29,6 +29,7 @@ from ._common import (
     DEFAULT_CONFIG,
     Protocol,
     ProxyConfig,
+    canonical_http_url,
     logger,
 )
 from ._io import (
@@ -74,6 +75,7 @@ __all__ = [
     "Policy",
     "RequestHeaders",
     "ResponseHeaders",
+    "canonical_http_url",
     "SocksProxyPool",
     "SocksProxySession",
     "SidecarManager",

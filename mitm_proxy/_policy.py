@@ -41,7 +41,7 @@ from typing import (
     Protocol as TypingProtocol,
 )
 
-from ._common import logger
+from ._common import canonical_http_url, logger
 from ._interceptor import _ResponseCapture
 
 if TYPE_CHECKING:
@@ -472,9 +472,10 @@ class ResponseHeaders(_Headers):
 class _UrlMatcher:
     """Compiled URL matcher shared by request and response rules.
 
-    Mirrors :class:`RequestInterceptor`: patterns without ``*`` are exact
-    matches (O(1) set lookup); patterns containing ``*`` use
-    :func:`fnmatch.fnmatch`-style globbing.  ``?`` is treated literally
+    Mirrors :class:`RequestInterceptor`: patterns without ``*`` are
+    exact matches (O(1) set lookup) after WHATWG URL canonicalization;
+    patterns containing ``*`` use :func:`fnmatch.fnmatch`-style globbing
+    against both raw and canonical spelling.  ``?`` is treated literally
     since it occurs in query strings.
     """
 
@@ -487,15 +488,23 @@ class _UrlMatcher:
         globs: list[str] = []
         for u in urls:
             if "*" in u:
+                # Wildcards are matched raw; WHATWG parsing would treat
+                # the '*' as part of a label and can mangle the pattern.
                 globs.append(u)
             else:
-                exact.add(u)
+                exact.add(canonical_http_url(u) or u)
         return cls(frozenset(exact), tuple(globs))
 
     def matches(self, url: str) -> bool:
-        if url in self.exact:
+        key = canonical_http_url(url) or url
+        if key in self.exact:
             return True
-        return any(fnmatch.fnmatch(url, p) for p in self.globs)
+        candidates = (url,) if key == url else (url, key)
+        return any(
+            fnmatch.fnmatch(candidate, p)
+            for p in self.globs
+            for candidate in candidates
+        )
 
 @dataclass(frozen=True)
 class _HeaderRule:
@@ -1042,6 +1051,11 @@ class DefaultPolicy:
         (exact unless the pattern contains ``*``); re-using a *name* replaces
         just that rule.  An empty *body* still commits a same-origin document
         and has zero flow-control footprint."""
+        if len(body) > 16000:
+            raise ValueError(
+                f"h2 stub bodies must be <= 16000 bytes (got {len(body)}); "
+                "h2 send_data does not fragment"
+            )
         rule = _StubRule(_UrlMatcher.compile(urls), body)
         self._stub_rules = {**self._stub_rules, name: rule}
 
